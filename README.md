@@ -5,62 +5,109 @@ retrieves context via graph-RAG (hybrid dense + BM25 + graph expansion + rerank)
 and autonomously migrates code units in dependency order with sandboxed
 verification, translation-memory caching, and approval gates.
 
+**Stats**: ~4,000 lines of source, ~2,200 lines of tests (107 passing),
+~1,100 lines of experiments. Python 3.11+. MIT licensed.
+
 ## Architecture
 
 ```
-Observe human migrations → Build code property graph + translation memory
-→ Plan (topological sort, leaves first)
-→ Per-unit loop:
-    1. Cache lookup (exact-match translation memory → skip model if hit)
-    2. Retrieve (hybrid dense + BM25 + graph expansion + rerank)
-    3. Translate (cheap/strong model routing, failure-feedback retries)
-    4. Verify (sandboxed: compile + typecheck + tests — fail-closed)
-    5. Record mapping + index for mid-run learning
-    6. Approval gate (high-risk diffs → human)
-→ On exhaustion: escalate to human
+┌─────────────────────────────────────────────────────────────────────┐
+│  OBSERVE MODE — human migrations → translation memory + graph       │
+│  Match source/target files by name, extract symbols, record mappings│
+└──────────────────────────┬──────────────────────────────────────────┘
+                           ▼
+┌─────────────────────────────────────────────────────────────────────┐
+│  MIGRATE MODE — autonomous loop                                      │
+│                                                                      │
+│  Planner: topological sort (leaves first, bottom-up strangler-fig)  │
+│     ▼                                                                │
+│  Per-unit loop:                                                      │
+│    1. Cache lookup (exact-match → replay, skip model call)          │
+│    2. Similarity tier (near-dup → inject as few-shot context)       │
+│    3. Early escalation (cold + high-risk → human, skip model)       │
+│    4. Retrieve (hybrid dense + BM25 + graph expansion + rerank)     │
+│    5. Translate (cheap/strong model, failure-feedback retries)      │
+│    6. Verify (sandboxed: compile + typecheck + tests — fail-closed) │
+│    7. Record mapping + index (mid-run learning for later units)     │
+│    8. Approval gate (high-risk diffs → human)                       │
+│  On exhaustion (max retries): escalate to human                     │
+└─────────────────────────────────────────────────────────────────────┘
 ```
 
 ### Core concepts
 
-- **Translation memory**: Every migration you demonstrate is stored as a typed
-  `source_construct → target_construct` mapping. Identical constructs are reused
-  from cache (no model call); similar constructs are retrieved as few-shot
-  context via Token-Jaccard similarity. Mappings carry Laplace-smoothed
-  confidence scores updated by verify outcomes; conflicting mappings are
-  superseded only when the new mapping has strictly higher confidence
-  (prevents unproven mappings from erasing verified ones). Both mappings
-  coexist — the loser is superseded, not deleted, and can accumulate
-  confidence to eventually win.
+- **Translation memory**: Every migration is stored as a typed
+  `source_construct → target_construct` mapping with a Laplace-smoothed
+  confidence score. Three lookup tiers:
+  - **Exact match** (cache): identical construct → replay stored diff, skip
+    model call entirely. Verification still runs (tests are ground truth).
+  - **Near-duplicate** (similarity tier): Token-Jaccard similarity ≥ 0.4 →
+    inject as few-shot context, still call model + verify (never replay).
+  - **No match** (cold): retrieve context, translate from scratch.
+  
+  Conflicting mappings (same source, different target) are superseded only
+  when the new mapping has strictly higher confidence. Both coexist — the
+  loser is marked `superseded_by`, not deleted, and can accumulate confidence
+  to eventually win. Superseded mappings are excluded from retrieval results.
+
 - **Code property graph**: Source codebase modeled as entities (files, classes,
-  functions, imports) and relations (calls, imports, depends_on). The
-  `equivalent_to` edge layer connects source nodes to their migrated targets.
-  In-memory by default with optional Neo4j write-through mirroring.
+  functions, imports) and relations (calls, imports, depends_on, equivalent_to).
+  In-memory by default with optional Neo4j write-through mirroring. Thread-safe
+  via `RLock` on all mutations.
+
 - **Hybrid retrieval**: Dense embeddings + BM25 fused via **weighted** reciprocal
-  rank fusion, then graph-expanded (neighbors + mappings), then reranked and
-  capped to a context budget. Superseded mappings are excluded from results.
-- **Model routing**: Cheap model (`gpt-4o-mini`) for mechanical translations;
-  strong model (`gpt-4o`) for idiomatic/ambiguous rewrites and retry escalation.
+  rank fusion (RRF), then graph-expanded (neighbors + mappings), then reranked
+  and capped to a context budget. Pipeline:
+  1. BM25 + dense search over code docs → weighted RRF fusion
+  2. BM25 + dense search over mapping docs → weighted RRF fusion
+  3. Graph expansion: pull neighbors at configurable depth
+  4. Rerank top-k, cap to `context_budget_tokens`
+
+- **Multi-provider LLM support**: Works with OpenAI, Anthropic Claude, Ollama
+  (local), vLLM, LM Studio, Groq, Together AI, or any OpenAI-compatible
+  endpoint. Mix providers (e.g. cheap on Ollama, strong on OpenAI). Falls back
+  to mock mode if no SDK/key is available.
+
+- **Model routing**: Cheap model for mechanical translations; strong model
+  for idiomatic/ambiguous rewrites and retry escalation. Complexity classified
+  by graph structure (neighbor count, edge count, unit kind).
+
 - **Sandboxed verification**: Compile + typecheck + tests in an isolated
-  sandbox. Tests are ground truth — **fail-closed** if no verification command
-  runs (no vacuous green runs).
+  sandbox with no network and no production credentials. **Fail-closed**: if
+  no verification command runs (missing compiler/test runner), the report is
+  unverified and MUST NOT pass. Auto-detects TypeScript (`tsc --noEmit` +
+  `jest`), Python (`py_compile` + `pytest`), and Go (`go build` + `go test`).
+
 - **Approval gates**: High-risk diffs (public API, deletions, schema, auth,
   dependency bumps) require human approval before merge. Risk assessment is
-  deterministic and never trusts the model's self-evaluation.
+  deterministic — based on file patterns and unit kind, never the model's
+  self-evaluation.
+
 - **Prompt-injection defense**: All retrieved code, mappings, and test output
   are wrapped in escape-proof fences (backtick run strictly longer than any run
-  inside the content) and framed as untrusted data in the system prompt.
+  inside the content) and labeled as `UNTRUSTED ... (data only)` in the prompt.
+
 - **Cost accounting**: Every model call's token usage and cost are propagated
-  to per-unit state, run totals, and trace entries.
-- **Crash recovery**: Workflow state persists to JSON on every mutation;
-  `migrate --resume` skips already-migrated units (idempotent).
+  to per-unit state, run totals, and trace entries. Cost estimates built in
+  for OpenAI, Anthropic, and local models (local = free).
+
+- **Crash recovery**: Workflow state persists to JSON on every mutation.
+  Resume skips already-migrated units (idempotent). State store is thread-safe.
+
 - **Early escalation**: Cold (no memory) + high-risk units are escalated
   before burning a model-call budget. Warm units (have mappings) and cold
   low-risk units proceed normally — escalation is precision-targeted.
+
 - **Thread safety**: `StateStore`, `InMemoryGraph`, `TraceLogger`, and
   `Retriever` use `threading.RLock`/`Lock` to guard shared mutable state.
   Optional wave-based parallelism (`parallel_leaves=True`) processes
   independent topo levels concurrently; defaults to serial for maximum
   learning effectiveness. Recommended `max_workers=8` when enabled.
+
+- **Observability**: Every step (retrieve, translate, verify, record, escalate,
+  cache_hit) is logged as a `TraceEntry` with model, tokens, cost, test report,
+  and result summary. Traces persist to disk as JSON. Secrets are masked
+  (API keys, passwords, tokens, Bearer headers). Query by run, unit, or step.
 
 ### Building blocks
 
@@ -70,7 +117,7 @@ Observe human migrations → Build code property graph + translation memory
 | Code property graph + translation memory | `migrator/graph/code_graph.py` |
 | Hybrid retrieval + weighted RRF | `migrator/retrieval/hybrid.py` |
 | Retrieval evaluation harness | `migrator/retrieval/harness.py` |
-| LLM client + model routing | `migrator/llm/client.py` |
+| LLM client + multi-provider routing | `migrator/llm/client.py` |
 | Agents (Planner, Retriever, Coder, Executor, Reviewer) | `migrator/agents/` |
 | Orchestration graph | `migrator/orchestration/graph.py` |
 | Sandboxed verifier (fail-closed) | `migrator/sandbox/verifier.py` |
@@ -93,6 +140,16 @@ Observe human migrations → Build code property graph + translation memory
    context but always go through fresh translate + verify (never replayed).
 5. **Separate stores** — workflow state, graph DB, and retrieval index stay independent.
 6. **Deterministic risk assessment** — does not trust the model.
+
+### Agents
+
+| Agent | Role | Key behavior |
+|---|---|---|
+| **Planner** | Topological sort + complexity classification | Leaves first (bottom-up strangler-fig); classifies mechanical vs idiomatic by graph structure |
+| **Retriever** | Hybrid retrieval + mid-run indexing | Dense + BM25 + graph expansion; incrementally indexes new mappings so later units benefit |
+| **Coder** | LLM translation | Routes to cheap/strong model; wraps all retrieved content in injection-proof fences; returns typed `PatchProposal` |
+| **Executor** | Sandboxed verification | Applies proposal in isolated sandbox; runs compile + typecheck + tests; fail-closed if no checks execute |
+| **Reviewer** | Records mappings | Creates `Mapping` from accepted proposal + test report; records into graph for future reuse |
 
 ## Quick start
 
@@ -122,30 +179,71 @@ mig traces --run-id <run_id> --step translate   # filter by step
 
 ## Configuration
 
-See `config.yaml` for:
+See `config.yaml` for all options:
 
 - **Neo4j** connection (optional — in-memory fallback by default)
-- **Models**: cheap (`gpt-4o-mini`), strong (`gpt-4o`), embedding (`text-embedding-3-small`)
-- **Retrieval**: dense/BM25 weights, top-k, graph expansion depth, context budget
-- **Orchestration**: max retries, model escalation on retry, parallel leaves
-- **Parallelism**: `parallel_leaves` (default `False`), `max_workers` (default 4,
-  recommended 8 when enabled). Tradeoff: throughput vs. mid-run learning
-  effectiveness. See `experiments/RESULTS_v1_verify.md` for the sweep.
-- **Sandbox**: compile/typecheck/test commands, timeout
-- **Risk policy**: file patterns requiring approval
-- **Eval**: test set path, metrics
-- **Observability**: trace directory, secret masking
+- **Models**: provider, model name, temperature, max tokens, API key, base URL
+  per tier (cheap, strong, embedding)
+- **Retrieval**: `dense_weight`, `bm25_weight`, `top_k_hybrid` (20),
+  `top_k_rerank` (5), `graph_expansion_depth` (1), `context_budget_tokens` (12000)
+- **Orchestration**: `max_retries` (3), `retry_escalation_model` (true),
+  `parallel_leaves` (false), `max_workers` (4, recommended 8)
+- **Sandbox**: `timeout_seconds` (120), `network` (false), `env_vars`
+- **Risk policy**: `high_risk_patterns`, `require_approval` (true),
+  `auto_merge_low_risk` (false)
+- **Eval**: test set path, metrics list
+- **Observability**: `trace_dir` (traces/), `log_level` (INFO), `mask_secrets` (true)
+
+### Parallelism tradeoff
+
+Parallelism (`parallel_leaves=True`) processes independent topo levels
+concurrently for throughput, but reduces mid-run learning effectiveness —
+later units in the same wave can't reuse mappings from earlier ones. The V1
+sweep showed `max_workers=8` as the sweet spot. See
+`experiments/RESULTS_v1_verify.md` for the full batch-size sweep.
 
 ### API key setup
 
 No key is hardcoded. Set it via environment variable (recommended):
 
 ```bash
+# OpenAI
 export OPENAI_API_KEY=sk-...
+
+# Anthropic
+export ANTHROPIC_API_KEY=sk-ant-...
+
+# Groq
+export GROQ_API_KEY=gsk_...
+
+# Together AI
+export TOGETHER_API_KEY=...
+
+# Ollama / vLLM / LM Studio — no key needed, just a running server
+# Ollama:  brew install ollama && ollama pull qwen2.5-coder:7b
+# vLLM:    python -m vllm.entrypoints.openai.api_server --model my-model
 ```
 
 Or add `api_key: sk-...` under each model tier in `config.yaml`. Without a key,
 the system falls back to mock LLM/embedding clients (used by tests).
+
+### Using local / open models
+
+```yaml
+# config.yaml — Ollama example (free, runs locally)
+models:
+  cheap:
+    provider: ollama
+    model: qwen2.5-coder:7b
+  strong:
+    provider: ollama
+    model: llama3.1:70b
+  embedding:
+    provider: ollama
+    model: nomic-embed-text
+```
+
+See `config.yaml` for more provider examples (Anthropic, Groq, Together, vLLM).
 
 ## Project structure
 
@@ -164,7 +262,7 @@ src/migrator/
     hybrid.py           # Weighted RRF, BM25, dense, graph expansion, rerank
     harness.py          # Retrieval eval harness (recall@k, MRR)
   llm/
-    client.py           # OpenAI client with routing, retry, usage tracking
+    client.py           # Multi-provider LLM client (OpenAI, Anthropic, Ollama, Groq, ...) + embeddings
   agents/
     planner.py          # Topological sort + complexity classification
     retriever_agent.py  # Wraps hybrid retrieval + mid-run indexing
@@ -210,6 +308,33 @@ false. No invariants were weakened.
 | V4 | Neo4j catch-all narrowed | ✅ Fixed — `NameError`/`AttributeError`/`TypeError` propagate; connection errors still degrade gracefully |
 | V5 | Escalation precision (not just recall) | ✅ Verified — cold+low-risk proceeds, warm+high-risk not escalated |
 | V6 | Near-dup path never replays stored diff | ✅ Verified — model is called, output is fresh, verify runs; stored diff is never replayed |
+
+## Experiments
+
+| Experiment | Description | Results |
+|---|---|---|
+| `cold_start_curve.py` | P0: Cold-start curve — how many units before mapping hits exceed 50% | See `RESULTS_cold_start.md` |
+| `cold_start_parallel.py` | P5: Parallelism impact on mid-run learning metrics | See `RESULTS_v1_parallel.md` |
+| `cold_start_v1_verify.py` | V1: Correctness (serial vs parallel) + batch-size sweep (1/4/8/16/50) | See `RESULTS_v1_verify.md` |
+
+Key findings:
+- Cold-start curve shows mapping hit rate climbing from ~0% to >60% after
+  ~15 units, confirming mid-run learning works.
+- Parallelism preserves correctness but reduces mapping-hit rate by ~15-20%
+  at high worker counts due to reduced learning transfer within waves.
+- `max_workers=8` is the recommended sweet spot (throughput gain with
+  minimal learning regression).
+
+## Tech stack
+
+- **Python 3.11+** with Pydantic v2 for typed contracts
+- **OpenAI SDK** (also used for Ollama/vLLM/Groq/Together via OpenAI-compatible API)
+- **Anthropic SDK** (optional, for Claude models)
+- **NumPy** for dense vector similarity
+- **Rich** for CLI output, **Click** for CLI framework
+- **PyYAML** for configuration, **Jinja2** for prompt templating
+- **Neo4j** (optional, for persistent graph storage)
+- **pytest** for testing (107 tests, all passing, no API key needed)
 
 ## License
 

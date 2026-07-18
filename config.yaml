@@ -5,6 +5,44 @@ neo4j:
   username: neo4j
   password: password
 
+# ── LLM Provider Configuration ───────────────────────────────────────────
+# Supported providers: openai, anthropic, ollama, vllm, lmstudio, groq,
+# together, openai-compat (any OpenAI-compatible endpoint)
+#
+# Examples (uncomment the block you want):
+#
+# # OpenAI (default)
+# cheap:    { provider: openai, model: gpt-4o-mini }
+# strong:   { provider: openai, model: gpt-4o }
+#
+# # Anthropic Claude
+# cheap:    { provider: anthropic, model: claude-3-5-haiku-20241022 }
+# strong:   { provider: anthropic, model: claude-3-5-sonnet-20241022 }
+#
+# # Ollama (local, free — install from ollama.com, pull a model first)
+# cheap:    { provider: ollama, model: qwen2.5-coder:7b }
+# strong:   { provider: ollama, model: llama3.1:70b }
+#
+# # Groq (fast inference, free tier)
+# cheap:    { provider: groq, model: llama-3.3-70b-versatile }
+# strong:   { provider: groq, model: llama-3.3-70b-versatile }
+#
+# # Together AI
+# cheap:    { provider: together, model: meta-llama/Llama-3.3-70B-Instruct-Turbo }
+# strong:   { provider: together, model: meta-llama/Llama-3.3-70B-Instruct-Turbo }
+#
+# # vLLM / LM Studio (local OpenAI-compatible server)
+# cheap:    { provider: openai-compat, model: my-model, base_url: "http://localhost:8000/v1" }
+# strong:   { provider: openai-compat, model: my-model, base_url: "http://localhost:8000/v1" }
+#
+# # Mix providers (cheap on Ollama, strong on OpenAI)
+# cheap:    { provider: ollama, model: qwen2.5-coder:7b }
+# strong:   { provider: openai, model: gpt-4o }
+#
+# API keys: set via env var (OPENAI_API_KEY, ANTHROPIC_API_KEY, GROQ_API_KEY,
+# TOGETHER_API_KEY) or add `api_key: sk-...` to the model config.
+# Ollama/vLLM/LM Studio need no key — just a running server.
+
 models:
   cheap:
     provider: openai

@@ -1,4 +1,10 @@
-"""LLM client with model routing (cheap vs strong) and structured output.
+"""LLM client with multi-provider support, model routing, and structured output.
+
+Supports:
+  - openai       (default, also works for any OpenAI-compatible endpoint)
+  - anthropic    (Claude models via anthropic SDK)
+  - ollama       (local open models via Ollama's OpenAI-compatible API)
+  - openai-compat (generic OpenAI-compatible: vLLM, LM Studio, Together, Groq, etc.)
 
 Wraps every model call like an unreliable dependency: timeouts, malformed
 output, rate limits all surface as exceptions that the orchestrator can retry.
@@ -6,6 +12,7 @@ output, rate limits all surface as exceptions that the orchestrator can retry.
 from __future__ import annotations
 
 import json
+import os
 import time
 from typing import Any
 
@@ -31,26 +38,177 @@ class LLMResponse(BaseModel):
     raw: Any = None
 
 
+# ── Provider backends ────────────────────────────────────────────────────
+
+class _OpenAICompatBackend:
+    """Works with OpenAI, Ollama, vLLM, LM Studio, Together, Groq, etc.
+    Any endpoint that speaks the OpenAI chat completions API."""
+
+    def __init__(self, cfg: ModelConfig) -> None:
+        self.cfg = cfg
+        self._client = None
+        try:
+            from openai import OpenAI
+            kwargs: dict[str, Any] = {}
+            api_key = cfg.api_key or self._default_api_key()
+            if api_key:
+                kwargs["api_key"] = api_key
+            base_url = cfg.base_url or self._default_base_url()
+            if base_url:
+                kwargs["base_url"] = base_url
+            self._client = OpenAI(**kwargs)
+        except Exception:
+            self._client = None
+
+    def _default_api_key(self) -> str:
+        if self.cfg.provider == "openai":
+            return os.environ.get("OPENAI_API_KEY", "")
+        if self.cfg.provider == "groq":
+            return os.environ.get("GROQ_API_KEY", "")
+        if self.cfg.provider == "together":
+            return os.environ.get("TOGETHER_API_KEY", "")
+        # ollama, vLLM, LM Studio — no key needed
+        return ""
+
+    def _default_base_url(self) -> str:
+        if self.cfg.provider == "ollama":
+            return os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+        if self.cfg.provider == "groq":
+            return "https://api.groq.com/openai/v1"
+        if self.cfg.provider == "together":
+            return "https://api.together.xyz/v1"
+        if self.cfg.provider == "openai-compat":
+            return os.environ.get("LLM_BASE_URL", "")
+        return ""
+
+    @property
+    def available(self) -> bool:
+        return self._client is not None
+
+    def call(
+        self, messages: list[dict[str, str]], cfg: ModelConfig, timeout: float
+    ) -> LLMResponse:
+        t0 = time.time()
+        resp = self._client.chat.completions.create(
+            model=cfg.model,
+            messages=messages,
+            temperature=cfg.temperature,
+            max_tokens=cfg.max_tokens,
+            timeout=timeout,
+        )
+        latency = (time.time() - t0) * 1000
+        content = resp.choices[0].message.content or ""
+        tokens_in = resp.usage.prompt_tokens if resp.usage else 0
+        tokens_out = resp.usage.completion_tokens if resp.usage else 0
+        cost = LLMClient._estimate_cost(cfg.model, tokens_in, tokens_out)
+        return LLMResponse(
+            content=content,
+            model=cfg.model,
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
+            cost=cost,
+            latency_ms=latency,
+            raw=resp,
+        )
+
+
+class _AnthropicBackend:
+    """Anthropic Claude via the anthropic SDK."""
+
+    def __init__(self, cfg: ModelConfig) -> None:
+        self.cfg = cfg
+        self._client = None
+        try:
+            import anthropic
+            api_key = cfg.api_key or os.environ.get("ANTHROPIC_API_KEY", "")
+            if api_key:
+                self._client = anthropic.Anthropic(api_key=api_key)
+        except Exception:
+            self._client = None
+
+    @property
+    def available(self) -> bool:
+        return self._client is not None
+
+    def call(
+        self, messages: list[dict[str, str]], cfg: ModelConfig, timeout: float
+    ) -> LLMResponse:
+        t0 = time.time()
+        # Convert OpenAI-style messages to Anthropic format
+        system_msg = ""
+        user_msgs: list[dict[str, str]] = []
+        for m in messages:
+            if m["role"] == "system":
+                system_msg += m["content"] + "\n"
+            else:
+                user_msgs.append(m)
+
+        resp = self._client.messages.create(
+            model=cfg.model,
+            system=system_msg.strip() or None,
+            messages=user_msgs,
+            temperature=cfg.temperature,
+            max_tokens=cfg.max_tokens,
+            timeout=timeout,
+        )
+        latency = (time.time() - t0) * 1000
+        content = resp.content[0].text if resp.content else ""
+        tokens_in = resp.usage.input_tokens if resp.usage else 0
+        tokens_out = resp.usage.output_tokens if resp.usage else 0
+        cost = LLMClient._estimate_cost(cfg.model, tokens_in, tokens_out)
+        return LLMResponse(
+            content=content,
+            model=cfg.model,
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
+            cost=cost,
+            latency_ms=latency,
+            raw=resp,
+        )
+
+
+# Provider registry
+_PROVIDERS = {
+    "openai": _OpenAICompatBackend,
+    "openai-compat": _OpenAICompatBackend,
+    "ollama": _OpenAICompatBackend,
+    "vllm": _OpenAICompatBackend,
+    "lmstudio": _OpenAICompatBackend,
+    "groq": _OpenAICompatBackend,
+    "together": _OpenAICompatBackend,
+    "anthropic": _AnthropicBackend,
+}
+
+
 class LLMClient:
-    """OpenAI-compatible client with retry and structured output support."""
+    """Multi-provider LLM client with retry and structured output support.
+
+    Provider is determined by the `provider` field in ModelConfig.
+    Supported: openai, anthropic, ollama, vllm, lmstudio, groq, together,
+    openai-compat (any OpenAI-compatible endpoint).
+    Falls back to mock mode if no provider SDK / API key is available.
+    """
 
     def __init__(self, cheap: ModelConfig, strong: ModelConfig) -> None:
         self.cheap = cheap
         self.strong = strong
-        self._client = None
-        self._init_client()
+        self._backends: dict[str, Any] = {}
+        self._init_backends()
 
-    def _init_client(self) -> None:
-        try:
-            from openai import OpenAI
-            kwargs: dict[str, Any] = {}
-            if self.cheap.api_key:
-                kwargs["api_key"] = self.cheap.api_key
-            if self.cheap.base_url:
-                kwargs["base_url"] = self.cheap.base_url
-            self._client = OpenAI(**kwargs)
-        except Exception:
-            self._client = None  # will use mock mode
+    def _init_backends(self) -> None:
+        for tier_cfg in (self.cheap, self.strong):
+            provider = tier_cfg.provider or "openai"
+            if provider not in self._backends:
+                backend_cls = _PROVIDERS.get(provider, _OpenAICompatBackend)
+                try:
+                    backend = backend_cls(tier_cfg)
+                    self._backends[provider] = backend
+                except Exception:
+                    self._backends[provider] = None
+
+    def _get_backend(self, cfg: ModelConfig) -> Any:
+        provider = cfg.provider or "openai"
+        return self._backends.get(provider)
 
     def complete(
         self,
@@ -68,7 +226,7 @@ class LLMClient:
                 last_err = e
                 if not e.retryable or attempt == max_retries - 1:
                     raise
-                time.sleep(2 ** attempt)  # exponential backoff
+                time.sleep(2 ** attempt)
             except Exception as e:
                 last_err = e
                 if attempt == max_retries - 1:
@@ -96,7 +254,6 @@ class LLMClient:
         try:
             return json.loads(resp.content), resp
         except json.JSONDecodeError:
-            # Try to extract JSON from markdown code blocks
             content = resp.content
             if "```json" in content:
                 start = content.index("```json") + 7
@@ -109,31 +266,11 @@ class LLMClient:
             raise LLMError(f"Malformed JSON output: {resp.content[:200]}", retryable=True)
 
     def _call(self, messages: list[dict[str, str]], cfg: ModelConfig, timeout: float) -> LLMResponse:
-        if self._client is None:
+        backend = self._get_backend(cfg)
+        if backend is None or not backend.available:
             return self._mock_call(messages, cfg)
         try:
-            t0 = time.time()
-            resp = self._client.chat.completions.create(
-                model=cfg.model,
-                messages=messages,
-                temperature=cfg.temperature,
-                max_tokens=cfg.max_tokens,
-                timeout=timeout,
-            )
-            latency = (time.time() - t0) * 1000
-            content = resp.choices[0].message.content or ""
-            tokens_in = resp.usage.prompt_tokens if resp.usage else 0
-            tokens_out = resp.usage.completion_tokens if resp.usage else 0
-            cost = self._estimate_cost(cfg.model, tokens_in, tokens_out)
-            return LLMResponse(
-                content=content,
-                model=cfg.model,
-                tokens_in=tokens_in,
-                tokens_out=tokens_out,
-                cost=cost,
-                latency_ms=latency,
-                raw=resp,
-            )
+            return backend.call(messages, cfg, timeout)
         except Exception as e:
             err_str = str(e).lower()
             if "rate" in err_str or "timeout" in err_str or "overloaded" in err_str:
@@ -141,7 +278,7 @@ class LLMClient:
             raise LLMError(str(e), retryable=False)
 
     def _mock_call(self, messages: list[dict[str, str]], cfg: ModelConfig) -> LLMResponse:
-        """Fallback when no API key is configured — returns a placeholder."""
+        """Fallback when no provider SDK / API key is configured."""
         return LLMResponse(
             content='{"placeholder": true, "message": "No LLM API configured"}',
             model=cfg.model,
@@ -153,17 +290,26 @@ class LLMClient:
 
     @staticmethod
     def _estimate_cost(model: str, tokens_in: int, tokens_out: int) -> float:
-        # Rough cost estimates per 1K tokens
         rates = {
             "gpt-4o": (0.0025, 0.01),
             "gpt-4o-mini": (0.00015, 0.0006),
+            "claude-3-5-sonnet-20241022": (0.003, 0.015),
+            "claude-3-5-haiku-20241022": (0.0008, 0.004),
+            "llama3.1:8b": (0.0, 0.0),       # local — free
+            "llama3.1:70b": (0.0, 0.0),      # local — free
+            "qwen2.5-coder:7b": (0.0, 0.0),  # local — free
+            "deepseek-coder-v2:16b": (0.0, 0.0),
         }
         in_rate, out_rate = rates.get(model, (0.001, 0.002))
         return (tokens_in / 1000 * in_rate) + (tokens_out / 1000 * out_rate)
 
 
 class EmbeddingClient:
-    """Embedding API client for dense retrieval."""
+    """Embedding API client for dense retrieval.
+
+    Supports OpenAI and any OpenAI-compatible embedding endpoint (Ollama,
+    vLLM, etc.). Falls back to deterministic mock embeddings offline.
+    """
 
     def __init__(self, cfg: ModelConfig) -> None:
         self.cfg = cfg
@@ -171,19 +317,21 @@ class EmbeddingClient:
         try:
             from openai import OpenAI
             kwargs: dict[str, Any] = {}
-            if cfg.api_key:
-                kwargs["api_key"] = cfg.api_key
-            if cfg.base_url:
-                kwargs["base_url"] = cfg.base_url
+            api_key = cfg.api_key or os.environ.get("OPENAI_API_KEY", "")
+            if api_key:
+                kwargs["api_key"] = api_key
+            base_url = cfg.base_url
+            if not base_url and cfg.provider == "ollama":
+                base_url = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+            if base_url:
+                kwargs["base_url"] = base_url
             self._client = OpenAI(**kwargs)
         except Exception:
             self._client = None
 
     def embed(self, text: str) -> list[float]:
         if self._client is None:
-            # Deterministic mock embedding for offline use
             return self._mock_embed(text, self.cfg.model)
-
         try:
             resp = self._client.embeddings.create(
                 input=text,
@@ -205,7 +353,6 @@ class EmbeddingClient:
                 chunk = chunk + h[:4 - len(chunk)]
             val = struct.unpack('<f', chunk)[0]
             vec.append(val)
-        # Normalize
         import math
         norm = math.sqrt(sum(v * v for v in vec)) or 1.0
         return [v / norm for v in vec]
