@@ -1,0 +1,108 @@
+# Test set for Graph-RAG migration regression tests
+# Run with: mig eval --testset tests/cases.yaml
+
+- name: simple_import
+  category: clean_one_to_one
+  source_language: python
+  target_language: typescript
+  source: |
+    import os
+    from typing import List
+  expected_target: |
+    import * as os from 'os';
+    import { List } from 'typescript-helpers';
+  expected_pass: true
+
+- name: class_with_inheritance
+  category: clean_one_to_one
+  source_language: python
+  target_language: typescript
+  source: |
+    class Animal:
+        def __init__(self, name: str):
+            self.name = name
+        def speak(self) -> str:
+            return ""
+  expected_target: |
+    class Animal {
+        constructor(public name: string) {}
+        speak(): string {
+            return "";
+        }
+    }
+  expected_pass: true
+
+- name: async_function
+  category: idiomatic_rewrite
+  source_language: python
+  target_language: typescript
+  source: |
+    async def fetch_data(url: str) -> dict:
+        response = await http_get(url)
+        return response.json()
+  expected_target: |
+    async function fetchData(url: string): Promise<Record<string, any>> {
+        const response = await httpGet(url);
+        return response.json();
+    }
+  expected_pass: true
+
+- name: error_handling
+  category: idiomatic_rewrite
+  source_language: python
+  target_language: typescript
+  source: |
+    try:
+        result = risky_operation()
+    except ValueError as e:
+        print(f"Error: {e}")
+        result = None
+  expected_target: |
+    try {
+        const result = riskyOperation();
+    } catch (e) {
+        console.log(`Error: ${e}`);
+        const result = null;
+    }
+  expected_pass: true
+
+- name: no_equivalent
+  category: no_target_equivalent
+  source_language: python
+  target_language: typescript
+  source: |
+    @contextmanager
+    def managed_resource():
+        resource = acquire()
+        yield resource
+        release(resource)
+  expected_target: ""
+  expected_pass: false
+  expected_escalation: true
+
+- name: circular_dependency
+  category: circular_dependencies
+  source_language: python
+  target_language: typescript
+  source: |
+    def a():
+        return b()
+    def b():
+        return a()
+  expected_target: ""
+  expected_pass: false
+
+- name: generated_code
+  category: generated_code
+  source_language: python
+  target_language: typescript
+  source: |
+    # AUTO-GENERATED — do not edit
+    def get_user_by_id_12345():
+        return User.objects.filter(id=12345).first()
+  expected_target: |
+    // AUTO-GENERATED — do not edit
+    function getUserById12345() {
+        return User.objects.filter({ id: 12345 }).first();
+    }
+  expected_pass: true

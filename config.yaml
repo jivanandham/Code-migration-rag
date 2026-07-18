@@ -1,0 +1,65 @@
+# Graph-RAG Migrator configuration
+
+neo4j:
+  uri: bolt://localhost:7687
+  username: neo4j
+  password: password
+
+models:
+  cheap:
+    provider: openai
+    model: gpt-4o-mini
+    temperature: 0.0
+    max_tokens: 4096
+  strong:
+    provider: openai
+    model: gpt-4o
+    temperature: 0.0
+    max_tokens: 8192
+  embedding:
+    provider: openai
+    model: text-embedding-3-small
+    dimensions: 1536
+
+retrieval:
+  dense_weight: 0.5
+  bm25_weight: 0.5
+  top_k_hybrid: 20
+  top_k_rerank: 5
+  graph_expansion_depth: 1
+  context_budget_tokens: 12000
+
+orchestration:
+  max_retries: 3
+  retry_escalation_model: true   # escalate to strong model on retry
+  parallel_units: false          # sequential by default (dependency order)
+
+sandbox:
+  timeout_seconds: 120
+  network: false
+  env_vars: {}
+
+risk_policy:
+  high_risk_patterns:
+    - "public API"
+    - "deletion"
+    - "schema/migration"
+    - "auth"
+    - "dependency version bump"
+  require_approval: true
+  auto_merge_low_risk: false
+
+eval:
+  testset_path: tests/cases.yaml
+  metrics:
+    - autonomous_rate
+    - test_pass_rate
+    - mapping_hit_rate
+    - escalation_rate
+    - retries_per_unit
+    - cost_per_unit
+
+observability:
+  trace_dir: traces/
+  log_level: INFO
+  mask_secrets: true
