@@ -188,7 +188,7 @@ class Coder:
                 lines.append(f"{getattr(t, 'name', 'test')}: {msg[:300]}")
         stderr = getattr(report, "stderr", "")
         if stderr:
-            lines.append(f"stderr (truncated): {stderr[:1000]}")
+            lines.append(f"stderr (truncated): {stderr[-1000:]}")
         return "\n".join(lines) or "Tests failed with no captured output."
 
     def _parse_proposal(

@@ -111,3 +111,57 @@ def test_orchestration_full_loop(tmp_path):
     # Check that at least the retrieve step was traced
     traces = trace_logger.query(run_id=state.run_id, step="retrieve")
     assert len(traces) == 1
+
+
+def test_orchestration_oversized_escalation(tmp_path):
+    """Test that a unit whose source code alone exceeds budget is escalated early."""
+    graph = CodeGraph()
+    sym = SymbolRef(name="huge", kind="function", file_path="src.py", qualified_name="huge")
+    # 8000 characters of 'x' -> ~2000 tokens
+    graph.add_symbol(sym, extra_props={"code": "x" * 8000})
+
+    # Set context budget to only 200 tokens
+    retriever = Retriever(graph=graph, embed_fn=None, context_budget_tokens=200)
+    retriever.index_code(sym, "x" * 8000)
+
+    risk_assessor = RiskAssessor()
+    gate = ApprovalGate(require_approval=False)
+    state_store = StateStore()
+    trace_logger = TraceLogger(trace_dir=str(tmp_path / "traces"), mask=True)
+
+    class FailLLM:
+        cheap = None
+        strong = None
+        def complete_json(self, messages, model_tier="cheap", max_retries=3):
+            raise AssertionError("Model should NOT be called for oversized unit")
+
+    # Always pass verification (won't be reached anyway)
+    class PassVerifier:
+        def apply(self, proposal): pass
+        def run_tests(self):
+            return TestReport(passed=True, compile_ok=True, typecheck_ok=True, verified=True)
+
+    orch = OrchestrationGraph(
+        planner=Planner(graph),
+        retriever=RetrieverAgent(retriever),
+        coder=Coder(FailLLM(), risk_assessor, "python", "typescript"),
+        executor=Executor(PassVerifier()),
+        reviewer=Reviewer(graph),
+        gate=gate,
+        state_store=state_store,
+        trace_logger=trace_logger,
+        max_retries=2,
+        source_language="python",
+        target_language="typescript",
+    )
+
+    state = orch.run([sym])
+    # Verify the unit is marked escalated
+    unit_state = state.units[0]
+    from migrator.contracts import UnitStatus
+    assert unit_state.status == UnitStatus.ESCALATED
+    
+    # Check trace log for escalation step
+    escalations = trace_logger.query(run_id=state.run_id, step="escalate")
+    assert len(escalations) == 1
+    assert "Oversized unit" in escalations[0].result_summary

@@ -41,6 +41,7 @@ class RetrievalConfig:
     top_k_rerank: int = 5
     graph_expansion_depth: int = 1
     context_budget_tokens: int = 12000
+    min_neighbors: int = 2
 
 
 @dataclass

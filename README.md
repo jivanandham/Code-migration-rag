@@ -63,10 +63,10 @@ verification, translation-memory caching, and approval gates.
   3. Graph expansion: pull neighbors at configurable depth
   4. Rerank top-k, cap to `context_budget_tokens`
 
-- **Multi-provider LLM support**: Works with OpenAI, Anthropic Claude, Ollama
-  (local), vLLM, LM Studio, Groq, Together AI, or any OpenAI-compatible
-  endpoint. Mix providers (e.g. cheap on Ollama, strong on OpenAI). Falls back
-  to mock mode if no SDK/key is available.
+- **Multi-provider LLM support**: Works with OpenAI, Google Gemini, Anthropic
+  Claude, Ollama (local), vLLM, LM Studio, Groq, Together AI, or any
+  OpenAI-compatible endpoint. Mix providers (e.g. cheap on Gemini, strong on
+  OpenAI). Falls back to mock mode if no SDK/key is available.
 
 - **Model routing**: Cheap model for mechanical translations; strong model
   for idiomatic/ambiguous rewrites and retry escalation. Complexity classified
@@ -210,6 +210,11 @@ No key is hardcoded. Set it via environment variable (recommended):
 # OpenAI
 export OPENAI_API_KEY=sk-...
 
+# Google Gemini
+export GEMINI_API_KEY=...
+# or
+export GOOGLE_API_KEY=...
+
 # Anthropic
 export ANTHROPIC_API_KEY=sk-ant-...
 
@@ -227,6 +232,22 @@ export TOGETHER_API_KEY=...
 Or add `api_key: sk-...` under each model tier in `config.yaml`. Without a key,
 the system falls back to mock LLM/embedding clients (used by tests).
 
+### Using Google Gemini
+
+```yaml
+# config.yaml — Gemini example
+models:
+  cheap:
+    provider: gemini
+    model: gemini-2.0-flash
+  strong:
+    provider: gemini
+    model: gemini-2.5-pro
+  embedding:
+    provider: gemini
+    model: text-embedding-004
+```
+
 ### Using local / open models
 
 ```yaml
@@ -243,7 +264,7 @@ models:
     model: nomic-embed-text
 ```
 
-See `config.yaml` for more provider examples (Anthropic, Groq, Together, vLLM).
+See `config.yaml` for more provider examples (Gemini, Anthropic, Groq, Together, vLLM).
 
 ## Project structure
 
@@ -329,6 +350,7 @@ Key findings:
 
 - **Python 3.11+** with Pydantic v2 for typed contracts
 - **OpenAI SDK** (also used for Ollama/vLLM/Groq/Together via OpenAI-compatible API)
+- **Google GenAI SDK** (optional, for Gemini models — `pip install google-genai`)
 - **Anthropic SDK** (optional, for Claude models)
 - **NumPy** for dense vector similarity
 - **Rich** for CLI output, **Click** for CLI framework

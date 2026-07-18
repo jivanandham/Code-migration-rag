@@ -192,6 +192,16 @@ class OrchestrationGraph:
         # Retrieve context
         ctx = self._retrieve(unit, run_id)
 
+        # Check if a single unit's own source exceeds the budget (M4)
+        from ..retrieval.hybrid import estimate_tokens
+        node = self.planner.graph.find_node(unit)
+        original_code = node.properties.get("code", "") if node else ""
+        source_tokens = estimate_tokens(original_code or ctx.source_code)
+        budget = getattr(self.retriever, "retriever", self.retriever).context_budget_tokens
+        if source_tokens > budget:
+            self._escalate(unit, run_id, [f"Oversized unit: source code ({source_tokens} tokens) exceeds budget ({budget} tokens)"])
+            return
+
         # Similarity-tier reuse: prepend close-but-not-identical mappings as
         # strong few-shot context. We keep them separate in the trace so the
         # Coder can link mapping IDs and confidence updates remain correct.

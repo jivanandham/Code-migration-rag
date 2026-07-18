@@ -115,7 +115,21 @@ def reciprocal_rank_fusion(
 
 # ── Token estimation ─────────────────────────────────────────────────────
 
+_HAS_TIKTOKEN = False
+_encoder = None
+try:
+    import tiktoken
+    _encoder = tiktoken.get_encoding("cl100k_base")
+    _HAS_TIKTOKEN = True
+except Exception:
+    _encoder = None
+
 def estimate_tokens(text: str) -> int:
+    if _HAS_TIKTOKEN and _encoder is not None:
+        try:
+            return len(_encoder.encode(text, disallowed_special=()))
+        except Exception:
+            pass
     return max(1, len(text) // 4)
 
 
@@ -140,6 +154,7 @@ class Retriever:
         top_k_rerank: int = 5,
         graph_expansion_depth: int = 1,
         context_budget_tokens: int = 12000,
+        min_neighbors: int = 2,
     ) -> None:
         self.graph = graph
         self.embed_fn = embed_fn  # callable(str) -> list[float]
@@ -149,6 +164,7 @@ class Retriever:
         self.top_k_rerank = top_k_rerank
         self.graph_expansion_depth = graph_expansion_depth
         self.context_budget_tokens = context_budget_tokens
+        self.min_neighbors = min_neighbors
         self._bm25 = BM25Index()
         self._dense = DenseIndex()
         self._code_docs: list[str] = []
@@ -157,6 +173,7 @@ class Retriever:
         self._mapping_dense = DenseIndex()
         self._mapping_docs: list[Mapping] = []
         self._lock = threading.Lock()
+        self.trim_log: list[dict[str, int | float | bool | str]] = []
 
     def index_code(self, symbol: SymbolRef, code: str) -> None:
         doc_id = len(self._code_docs)
@@ -254,21 +271,138 @@ class Retriever:
                 source_code += self._code_docs[doc_id] + "\n\n"
                 scores[f"code_{doc_id}"] = score
 
-        # Cap to context budget
-        total_tokens = estimate_tokens(source_code)
-        for nc in neighbor_code:
-            total_tokens += estimate_tokens(nc)
-        for m in mappings:
-            total_tokens += estimate_tokens(m.source_construct + m.target_construct)
+        budget = self.context_budget_tokens
+        if not _HAS_TIKTOKEN:
+            budget = int(budget * 0.8)
 
-        # Trim if over budget (keep mappings first, then neighbors, then code)
-        while total_tokens > self.context_budget_tokens and neighbor_code:
-            neighbor_code.pop()
-            total_tokens = estimate_tokens(source_code)
+        # Cap to context budget with a 3-phase trim strategy:
+        # Phase 1: Drop neighbors above the floor (min_neighbors)
+        # Phase 2: Truncate source + neighbor code bodies to proportional shares
+        # Phase 3: Truncate mapping tails if still over
+        # Final:   Hard-truncate guarantee — the loop CANNOT exit over budget.
+
+        def _recount() -> int:
+            t = estimate_tokens(source_code)
             for nc in neighbor_code:
-                total_tokens += estimate_tokens(nc)
+                t += estimate_tokens(nc)
             for m in mappings:
-                total_tokens += estimate_tokens(m.source_construct + m.target_construct)
+                t += estimate_tokens(m.source_construct + m.target_construct)
+            return t
+
+        total_tokens = _recount()
+        tokens_before_trim = total_tokens
+        neighbors_before_trim = len(neighbor_code)
+        source_truncated = False
+        mappings_truncated = False
+
+        # Phase 1: Drop neighbors above the floor (largest first for faster convergence)
+        while total_tokens > budget and len(neighbor_code) > self.min_neighbors:
+            largest_idx = max(range(len(neighbor_code)), key=lambda i: len(neighbor_code[i]))
+            neighbor_code.pop(largest_idx)
+            total_tokens = _recount()
+
+        # Phase 2: Truncate neighbor code bodies (at floor, can't drop more)
+        if total_tokens > budget and neighbor_code:
+            overflow = total_tokens - budget
+            nc_tokens = sum(estimate_tokens(nc) for nc in neighbor_code)
+            # Target: shrink neighbor code by at least `overflow` tokens
+            target_nc_tokens = max(nc_tokens - overflow, len(neighbor_code) * 10)
+            
+            # Pro-rate based on avg char-to-token ratio of neighbors
+            total_nc_chars = sum(len(nc) for nc in neighbor_code)
+            ratio = total_nc_chars / max(1, nc_tokens)
+            chars_per_neighbor = max(40, int(target_nc_tokens * ratio) // max(len(neighbor_code), 1))
+            for idx in range(len(neighbor_code)):
+                nc = neighbor_code[idx]
+                if len(nc) > chars_per_neighbor:
+                    head = max(20, chars_per_neighbor * 2 // 3)
+                    tail = max(10, chars_per_neighbor // 3)
+                    neighbor_code[idx] = (
+                        nc[:head]
+                        + "\n# ... [truncated] ...\n"
+                        + nc[-tail:]
+                    )
+                    source_truncated = True
+            total_tokens = _recount()
+
+        # Phase 2b: Truncate source code (keep head + tail, never drop entirely)
+        if total_tokens > budget and source_code:
+            overflow = total_tokens - budget
+            source_tokens = estimate_tokens(source_code)
+            # Allocate: cut at least `overflow` tokens from source
+            target_source_tokens = max(source_tokens - overflow, 25)
+            ratio = len(source_code) / max(1, source_tokens)
+            target_chars = max(100, int(target_source_tokens * ratio))
+            if len(source_code) > target_chars:
+                head = max(40, target_chars * 2 // 3)
+                tail = max(20, target_chars // 3)
+                source_code = (
+                    source_code[:head]
+                    + "\n# ... [truncated for context budget] ...\n"
+                    + source_code[-tail:]
+                )
+                source_truncated = True
+            total_tokens = _recount()
+
+        # Phase 3: Truncate mapping tails if still over
+        if total_tokens > budget and mappings:
+            overflow = total_tokens - budget
+            for m in mappings:
+                if total_tokens <= budget:
+                    break
+                combined = m.source_construct + m.target_construct
+                combined_tokens = estimate_tokens(combined)
+                # Cut this mapping's share of the overflow
+                per_mapping_cut = max(1, overflow // max(len(mappings), 1))
+                target_tokens = max(combined_tokens - per_mapping_cut, 10)
+                
+                ratio = len(m.target_construct) / max(1, estimate_tokens(m.target_construct))
+                keep_chars = max(40, int(target_tokens * ratio))
+                if len(m.target_construct) > keep_chars:
+                    m.target_construct = (
+                        m.target_construct[:keep_chars]
+                        + "\n# ... [truncated] ...\n"
+                    )
+                    mappings_truncated = True
+                    total_tokens = _recount()
+                    overflow = total_tokens - budget
+
+        # Final guarantee: if STILL over budget, hard-truncate source to fit
+        if total_tokens > budget and source_code:
+            other_tokens = total_tokens - estimate_tokens(source_code)
+            available = max(budget - other_tokens, 25)
+            ratio = len(source_code) / max(1, estimate_tokens(source_code))
+            target_chars = int(available * ratio)
+            if len(source_code) > target_chars:
+                head = max(20, target_chars * 2 // 3)
+                tail = max(10, target_chars // 3)
+                source_code = (
+                    source_code[:head]
+                    + "\n# ... [truncated: hard] ...\n"
+                    + source_code[-tail:]
+                )
+                source_truncated = True
+                total_tokens = _recount()
+
+        # Record trim event if any trimming fired
+        neighbors_after = len(neighbor_code)
+        if (
+            neighbors_after < neighbors_before_trim
+            or source_truncated
+            or mappings_truncated
+        ):
+            self.trim_log.append({
+                "unit": unit.name,
+                "neighbors_before": neighbors_before_trim,
+                "neighbors_after": neighbors_after,
+                "neighbors_dropped": neighbors_before_trim - neighbors_after,
+                "tokens_before": tokens_before_trim,
+                "tokens_after": total_tokens,
+                "still_over_budget": total_tokens > budget,
+                "source_truncated": source_truncated,
+                "mappings_truncated": mappings_truncated,
+                "budget": budget,
+            })
 
         graph_relations = [
             {"source": e.source, "target": e.target, "relation": e.relation}

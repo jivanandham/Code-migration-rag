@@ -3,6 +3,7 @@
 Supports:
   - openai       (default, also works for any OpenAI-compatible endpoint)
   - anthropic    (Claude models via anthropic SDK)
+  - gemini       (Google Gemini models via google-genai SDK)
   - ollama       (local open models via Ollama's OpenAI-compatible API)
   - openai-compat (generic OpenAI-compatible: vLLM, LM Studio, Together, Groq, etc.)
 
@@ -167,6 +168,95 @@ class _AnthropicBackend:
         )
 
 
+class _GeminiBackend:
+    """Google Gemini via the google-genai SDK.
+
+    Uses the unified `google.genai` client which supports both the Gemini
+    Developer API and Vertex AI. API key is read from config, the
+    GEMINI_API_KEY env var, or GOOGLE_API_KEY env var.
+    """
+
+    def __init__(self, cfg: ModelConfig) -> None:
+        self.cfg = cfg
+        self._client = None
+        self._types = None
+        try:
+            from google import genai
+            from google.genai import types
+            self._types = types
+            api_key = cfg.api_key or os.environ.get(
+                "GEMINI_API_KEY", os.environ.get("GOOGLE_API_KEY", "")
+            )
+            if api_key:
+                self._client = genai.Client(api_key=api_key)
+            elif cfg.base_url:
+                # Vertex AI or custom endpoint
+                self._client = genai.Client(api_key="dummy")
+            else:
+                # Try default credentials (Vertex AI)
+                self._client = genai.Client(api_key="dummy")
+        except Exception:
+            self._client = None
+
+    @property
+    def available(self) -> bool:
+        return self._client is not None and self._types is not None
+
+    def call(
+        self, messages: list[dict[str, str]], cfg: ModelConfig, timeout: float
+    ) -> LLMResponse:
+        types = self._types
+        t0 = time.time()
+
+        # Convert OpenAI-style messages to Gemini format
+        system_instruction = ""
+        contents: list = []
+        for m in messages:
+            if m["role"] == "system":
+                system_instruction += m["content"] + "\n"
+            else:
+                # Gemini uses "user" and "model" roles
+                role = "model" if m["role"] == "assistant" else "user"
+                contents.append(
+                    types.Content(
+                        role=role,
+                        parts=[types.Part(text=m["content"])],
+                    )
+                )
+
+        config = types.GenerateContentConfig(
+            temperature=cfg.temperature,
+            max_output_tokens=cfg.max_tokens,
+        )
+        if system_instruction.strip():
+            config.system_instruction = system_instruction.strip()
+
+        resp = self._client.models.generate_content(
+            model=cfg.model,
+            contents=contents if contents else "Hello",
+            config=config,
+        )
+        latency = (time.time() - t0) * 1000
+
+        content = resp.text or ""
+        tokens_in = 0
+        tokens_out = 0
+        if resp.usage_metadata:
+            tokens_in = getattr(resp.usage_metadata, "prompt_token_count", 0) or 0
+            tokens_out = getattr(resp.usage_metadata, "candidates_token_count", 0) or 0
+
+        cost = LLMClient._estimate_cost(cfg.model, tokens_in, tokens_out)
+        return LLMResponse(
+            content=content,
+            model=cfg.model,
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
+            cost=cost,
+            latency_ms=latency,
+            raw=resp,
+        )
+
+
 # Provider registry
 _PROVIDERS = {
     "openai": _OpenAICompatBackend,
@@ -177,6 +267,7 @@ _PROVIDERS = {
     "groq": _OpenAICompatBackend,
     "together": _OpenAICompatBackend,
     "anthropic": _AnthropicBackend,
+    "gemini": _GeminiBackend,
 }
 
 
@@ -184,8 +275,8 @@ class LLMClient:
     """Multi-provider LLM client with retry and structured output support.
 
     Provider is determined by the `provider` field in ModelConfig.
-    Supported: openai, anthropic, ollama, vllm, lmstudio, groq, together,
-    openai-compat (any OpenAI-compatible endpoint).
+    Supported: openai, anthropic, gemini, ollama, vllm, lmstudio, groq,
+    together, openai-compat (any OpenAI-compatible endpoint).
     Falls back to mock mode if no provider SDK / API key is available.
     """
 
@@ -291,13 +382,23 @@ class LLMClient:
     @staticmethod
     def _estimate_cost(model: str, tokens_in: int, tokens_out: int) -> float:
         rates = {
+            # OpenAI
             "gpt-4o": (0.0025, 0.01),
             "gpt-4o-mini": (0.00015, 0.0006),
+            # Anthropic
             "claude-3-5-sonnet-20241022": (0.003, 0.015),
             "claude-3-5-haiku-20241022": (0.0008, 0.004),
-            "llama3.1:8b": (0.0, 0.0),       # local — free
-            "llama3.1:70b": (0.0, 0.0),      # local — free
-            "qwen2.5-coder:7b": (0.0, 0.0),  # local — free
+            # Google Gemini
+            "gemini-2.5-pro": (0.00125, 0.01),
+            "gemini-2.5-flash": (0.00015, 0.0006),
+            "gemini-2.0-flash": (0.0001, 0.0004),
+            "gemini-2.0-flash-lite": (0.000075, 0.0003),
+            "gemini-1.5-pro": (0.00125, 0.005),
+            "gemini-1.5-flash": (0.000075, 0.0003),
+            # Local — free
+            "llama3.1:8b": (0.0, 0.0),
+            "llama3.1:70b": (0.0, 0.0),
+            "qwen2.5-coder:7b": (0.0, 0.0),
             "deepseek-coder-v2:16b": (0.0, 0.0),
         }
         in_rate, out_rate = rates.get(model, (0.001, 0.002))
@@ -307,29 +408,48 @@ class LLMClient:
 class EmbeddingClient:
     """Embedding API client for dense retrieval.
 
-    Supports OpenAI and any OpenAI-compatible embedding endpoint (Ollama,
-    vLLM, etc.). Falls back to deterministic mock embeddings offline.
+    Supports OpenAI, Google Gemini, and any OpenAI-compatible embedding
+    endpoint (Ollama, vLLM, etc.). Falls back to deterministic mock
+    embeddings offline.
     """
 
     def __init__(self, cfg: ModelConfig) -> None:
         self.cfg = cfg
         self._client = None
-        try:
-            from openai import OpenAI
-            kwargs: dict[str, Any] = {}
-            api_key = cfg.api_key or os.environ.get("OPENAI_API_KEY", "")
-            if api_key:
-                kwargs["api_key"] = api_key
-            base_url = cfg.base_url
-            if not base_url and cfg.provider == "ollama":
-                base_url = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
-            if base_url:
-                kwargs["base_url"] = base_url
-            self._client = OpenAI(**kwargs)
-        except Exception:
-            self._client = None
+        self._gemini_client = None
+        provider = cfg.provider or "openai"
+
+        if provider == "gemini":
+            try:
+                from google import genai
+                api_key = cfg.api_key or os.environ.get(
+                    "GEMINI_API_KEY", os.environ.get("GOOGLE_API_KEY", "")
+                )
+                if api_key:
+                    self._gemini_client = genai.Client(api_key=api_key)
+            except Exception:
+                self._gemini_client = None
+        else:
+            try:
+                from openai import OpenAI
+                kwargs: dict[str, Any] = {}
+                api_key = cfg.api_key or os.environ.get("OPENAI_API_KEY", "")
+                if api_key:
+                    kwargs["api_key"] = api_key
+                base_url = cfg.base_url
+                if not base_url and provider == "ollama":
+                    base_url = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+                if base_url:
+                    kwargs["base_url"] = base_url
+                self._client = OpenAI(**kwargs)
+            except Exception:
+                self._client = None
 
     def embed(self, text: str) -> list[float]:
+        # Gemini embeddings path
+        if self._gemini_client is not None:
+            return self._embed_gemini(text)
+        # OpenAI-compatible path
         if self._client is None:
             return self._mock_embed(text, self.cfg.model)
         try:
@@ -338,6 +458,17 @@ class EmbeddingClient:
                 model=self.cfg.model,
             )
             return resp.data[0].embedding
+        except Exception:
+            return self._mock_embed(text, self.cfg.model)
+
+    def _embed_gemini(self, text: str) -> list[float]:
+        """Generate embeddings using the Google Gemini embed_content API."""
+        try:
+            resp = self._gemini_client.models.embed_content(
+                model=self.cfg.model,
+                contents=text,
+            )
+            return resp.embeddings[0].values
         except Exception:
             return self._mock_embed(text, self.cfg.model)
 

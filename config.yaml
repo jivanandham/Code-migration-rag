@@ -6,14 +6,22 @@ neo4j:
   password: password
 
 # ── LLM Provider Configuration ───────────────────────────────────────────
-# Supported providers: openai, anthropic, ollama, vllm, lmstudio, groq,
-# together, openai-compat (any OpenAI-compatible endpoint)
+# Supported providers: openai, anthropic, gemini, ollama, vllm, lmstudio,
+# groq, together, openai-compat (any OpenAI-compatible endpoint)
 #
 # Examples (uncomment the block you want):
 #
 # # OpenAI (default)
 # cheap:    { provider: openai, model: gpt-4o-mini }
 # strong:   { provider: openai, model: gpt-4o }
+#
+# # Google Gemini
+# cheap:    { provider: gemini, model: gemini-2.0-flash }
+# strong:   { provider: gemini, model: gemini-2.5-pro }
+#
+# # Google Gemini (budget-friendly)
+# cheap:    { provider: gemini, model: gemini-2.0-flash-lite }
+# strong:   { provider: gemini, model: gemini-2.5-flash }
 #
 # # Anthropic Claude
 # cheap:    { provider: anthropic, model: claude-3-5-haiku-20241022 }
@@ -35,12 +43,17 @@ neo4j:
 # cheap:    { provider: openai-compat, model: my-model, base_url: "http://localhost:8000/v1" }
 # strong:   { provider: openai-compat, model: my-model, base_url: "http://localhost:8000/v1" }
 #
-# # Mix providers (cheap on Ollama, strong on OpenAI)
-# cheap:    { provider: ollama, model: qwen2.5-coder:7b }
+# # Mix providers (cheap on Gemini, strong on OpenAI)
+# cheap:    { provider: gemini, model: gemini-2.0-flash }
 # strong:   { provider: openai, model: gpt-4o }
 #
-# API keys: set via env var (OPENAI_API_KEY, ANTHROPIC_API_KEY, GROQ_API_KEY,
-# TOGETHER_API_KEY) or add `api_key: sk-...` to the model config.
+# # Mix providers (cheap on Gemini, strong on Anthropic)
+# cheap:    { provider: gemini, model: gemini-2.5-flash }
+# strong:   { provider: anthropic, model: claude-3-5-sonnet-20241022 }
+#
+# API keys: set via env var (OPENAI_API_KEY, ANTHROPIC_API_KEY,
+# GEMINI_API_KEY or GOOGLE_API_KEY, GROQ_API_KEY, TOGETHER_API_KEY)
+# or add `api_key: ...` to the model config.
 # Ollama/vLLM/LM Studio need no key — just a running server.
 
 models:

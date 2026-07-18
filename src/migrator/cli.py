@@ -162,6 +162,7 @@ def migrate(ctx: click.Context, source: str, target: str, lang: str, target_lang
         top_k_rerank=config.retrieval.top_k_rerank,
         graph_expansion_depth=config.retrieval.graph_expansion_depth,
         context_budget_tokens=config.retrieval.context_budget_tokens,
+        min_neighbors=config.retrieval.min_neighbors,
     )
     for sym in symbols:
         code = sym.signature or sym.name
