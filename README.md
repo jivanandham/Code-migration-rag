@@ -5,7 +5,7 @@ retrieves context via graph-RAG (hybrid dense + BM25 + graph expansion + rerank)
 and autonomously migrates code units in dependency order with sandboxed
 verification, translation-memory caching, and approval gates.
 
-**Stats**: ~4,000 lines of source, ~2,200 lines of tests (107 passing),
+**Stats**: ~4,000 lines of source, ~2,200 lines of tests (113 passing),
 ~1,100 lines of experiments. Python 3.11+. MIT licensed.
 
 ## Architecture
@@ -156,7 +156,7 @@ verification, translation-memory caching, and approval gates.
 ```bash
 pip install -e ".[dev]"
 
-# Run the test suite (107 tests, no API key needed — uses mock LLMs)
+# Run the test suite (114 tests, no API key needed — uses mock LLMs)
 python -m pytest tests/ -v
 
 # 1. Observe mode — record your migrations to build the graph + memory
@@ -356,8 +356,8 @@ Key findings:
 - **Rich** for CLI output, **Click** for CLI framework
 - **PyYAML** for configuration, **Jinja2** for prompt templating
 - **Neo4j** (optional, for persistent graph storage)
-- **pytest** for testing (107 tests, all passing, no API key needed)
+- **pytest** for testing (113 passing, 1 skipped, no API key needed)
 
 ## License
 
-MIT
+[MIT](LICENSE)
