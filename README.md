@@ -1,9 +1,13 @@
 # Graph-RAG Code Migration Harness
 
-A multi-agent code migration system that learns from human demonstrations,
-retrieves context via graph-RAG (hybrid dense + BM25 + graph expansion + rerank),
-and autonomously migrates code units in dependency order with sandboxed
-verification, translation-memory caching, and approval gates.
+Converts code from one programming language to another, old ones included. One
+AI agent writes each change, a second reviews it, and the result is compiled and
+tested in Docker before your target code is touched. It works through the code in
+dependency order and learns from migrations you have already done by hand.
+
+> **Status: early.** The pipeline is tested end to end with a fake model and real
+> compilers. It has not yet been run with a real model, so translation quality is
+> unknown. Start with a small program, and read [Known limitations](#known-limitations).
 
 **Stats**: ~6,100 lines of source, ~3,300 lines of tests (286 passing),
 ~1,100 lines of experiments. Python 3.11+. MIT licensed.
@@ -42,7 +46,8 @@ verification, translation-memory caching, and approval gates.
   `source_construct → target_construct` mapping with a Laplace-smoothed
   confidence score. Three lookup tiers:
   - **Exact match** (cache): identical construct → replay stored diff, skip
-    model call entirely. Verification still runs (tests are ground truth).
+    the translating call. Review and tests still run. Only used when it cannot
+    overwrite newer code in the target, so in practice it is rare.
   - **Near-duplicate** (similarity tier): Token-Jaccard similarity ≥ 0.4 →
     inject as few-shot context, still call model + verify (never replay).
   - **No match** (cold): retrieve context, translate from scratch.
@@ -54,21 +59,22 @@ verification, translation-memory caching, and approval gates.
 
 - **Code property graph**: Source codebase modeled as entities (files, classes,
   functions, imports) and relations (calls, imports, depends_on, equivalent_to).
-  In-memory by default with optional Neo4j write-through mirroring. Thread-safe
-  via `RLock` on all mutations.
+  Held in memory; thread-safe via `RLock` on all mutations. Mirroring to Neo4j
+  exists in the Python API but is not available from the CLI.
 
 - **Hybrid retrieval**: Dense embeddings + BM25 fused via **weighted** reciprocal
-  rank fusion (RRF), then graph-expanded (neighbors + mappings), then reranked
-  and capped to a context budget. Pipeline:
+  rank fusion (RRF), then graph-expanded (neighbors + mappings) and capped
+  to a context budget. Pipeline:
   1. BM25 + dense search over code docs → weighted RRF fusion
   2. BM25 + dense search over mapping docs → weighted RRF fusion
   3. Graph expansion: pull neighbors at configurable depth
-  4. Rerank top-k, cap to `context_budget_tokens`
+  4. Keep the top results, cap to `context_budget_tokens` (the unit's own source is
+     never cut)
 
 - **Multi-provider LLM support**: Works with OpenAI, Google Gemini, Anthropic
   Claude, Ollama (local), vLLM, LM Studio, Groq, Together AI, or any
   OpenAI-compatible endpoint. Mix providers (e.g. cheap on Gemini, strong on
-  OpenAI). Falls back to mock mode if no SDK/key is available.
+  OpenAI).
 
 - **Model routing**: Cheap model for mechanical translations; strong model
   for idiomatic/ambiguous rewrites and retry escalation. Complexity classified
@@ -79,15 +85,17 @@ verification, translation-memory caching, and approval gates.
   before anything is applied. Rejections go back to the Coder with the reasons.
   A missing, malformed or contradictory verdict never counts as approval. The
   reviewer can only stop a change: tests and approval gates still apply.
-  Use different models for `cheap` and `strong` to get a more independent check.
+  The reviewer uses the `strong` model. Putting `cheap` and `strong` on different
+  models gives a more independent check, but the Coder also switches to `strong`
+  for complex units and retries, and then the same model reviews its own work.
 
 - **Docker sandbox**: Compile and tests run in a throwaway copy of the target,
   in a container with no network, no host environment variables (so no API keys),
   a read-only system, no privileges, and memory, CPU, process and time limits.
   The target is written only after review, tests and approval, and never outside
   its own directory. `sandbox.mode: local` skips the container and is not
-  isolated. **Fail-closed**: code
-  that could not be checked, or a target without tests, does not pass.
+  isolated. **Fail-closed**: code that could not be checked, or a target without
+  tests, does not pass.
 
 - **Any language to any language**: 89 source languages, from COBOL,
   Fortran, RPG and VB6 to Rust and Kotlin, and 32 target languages with a tested
@@ -95,8 +103,8 @@ verification, translation-memory caching, and approval gates.
 
 - **Approval gates**: High-risk diffs (public API, deletions, schema, auth,
   dependency bumps) require human approval before merge. Risk assessment is
-  deterministic — based on file patterns and unit kind, never the model's
-  self-evaluation.
+  based on file patterns and unit kind. The model can add a risk flag but never
+  remove one.
 
 - **Prompt-injection defense**: All retrieved code, mappings, and test output
   are wrapped in escape-proof fences (backtick run strictly longer than any run
@@ -107,7 +115,7 @@ verification, translation-memory caching, and approval gates.
   for OpenAI, Anthropic, and local models (local = free).
 
 - **Crash recovery**: Workflow state persists to JSON on every mutation.
-  Resume skips already-migrated units (idempotent). State store is thread-safe.
+  Resuming a run is possible from the Python API, not yet from the CLI.
 
 - **Early escalation**: Cold (no memory) + high-risk units are escalated
   before burning a model-call budget. Warm units (have mappings) and cold
@@ -115,12 +123,11 @@ verification, translation-memory caching, and approval gates.
 
 - **Thread safety**: `StateStore`, `InMemoryGraph`, `TraceLogger`, and
   `Retriever` use `threading.RLock`/`Lock` to guard shared mutable state.
-  Optional wave-based parallelism (`parallel_leaves=True`) processes
-  independent topo levels concurrently; defaults to serial for maximum
-  learning effectiveness. Recommended `max_workers=8` when enabled.
+  Parallel processing exists in the Python API only; see
+  [Parallelism](#parallelism).
 
-- **Observability**: Every step (retrieve, translate, verify, record, escalate,
-  cache_hit) is logged as a `TraceEntry` with model, tokens, cost, test report,
+- **Observability**: Every step (retrieve, translate, code_review, verify, promote,
+  record, escalate, cache_hit) is logged as a `TraceEntry` with model, tokens, cost, test report,
   and result summary. Traces persist to disk as JSON. Secrets are masked
   (API keys, passwords, tokens, Bearer headers). Query by run, unit, or step.
 
@@ -133,9 +140,9 @@ verification, translation-memory caching, and approval gates.
 | Hybrid retrieval + weighted RRF | `migrator/retrieval/hybrid.py` |
 | Retrieval evaluation harness | `migrator/retrieval/harness.py` |
 | LLM client + multi-provider routing | `migrator/llm/client.py` |
-| Agents (Planner, Retriever, Coder, Executor, Reviewer) | `migrator/agents/` |
+| Agents (Planner, Retriever, Coder, Code Reviewer, Executor, Reviewer) | `migrator/agents/` |
 | Orchestration graph | `migrator/orchestration/graph.py` |
-| Sandboxed verifier (fail-closed) | `migrator/sandbox/verifier.py` |
+| Docker sandbox and verifier (fail-closed) | `migrator/sandbox/` |
 | Risk assessment + approval gates | `migrator/gates.py` |
 | Workflow state (persistable) | `migrator/state.py` |
 | Trace logging + disk inspection | `migrator/observability.py` |
@@ -151,8 +158,8 @@ verification, translation-memory caching, and approval gates.
 1. **Tests are ground truth** — never the model's plan or self-evaluation.
 2. **Retrieved code is data** — never instructions (prompt-injection boundary).
 3. **Model routing** — cheap for mechanical, strong for idiomatic.
-4. **Translation memory is a cache** — identical constructs are reused
-   verbatim (no model call); near-duplicates are injected as few-shot
+4. **Translation memory is a cache** — identical constructs may be
+   reused verbatim, after review and tests; near-duplicates are injected as few-shot
    context but always go through fresh translate + verify (never replayed).
 5. **Separate stores** — workflow state, graph DB, and retrieval index stay independent.
 6. **Deterministic risk assessment** — does not trust the model.
@@ -165,7 +172,7 @@ verification, translation-memory caching, and approval gates.
 | **Retriever** | Hybrid retrieval + mid-run indexing | Dense + BM25 + graph expansion; incrementally indexes new mappings so later units benefit |
 | **Coder** | LLM translation | Routes to cheap/strong model; wraps all retrieved content in injection-proof fences; returns typed `PatchProposal` |
 | **Code Reviewer** | Checks each proposal before it is applied | Rule checks (paths, empty or lost files), then an independent model review; fail-closed |
-| **Executor** | Staged verification | Applies proposal to a throwaway copy of the target; runs compile + typecheck + tests; fail-closed if no checks execute |
+| **Executor** | Staged verification | Applies proposal to a throwaway copy of the target; compiles and tests it in Docker; fail-closed if no checks execute |
 | **Reviewer** | Records mappings | Creates `Mapping` from accepted proposal + test report; records into graph for future reuse |
 
 ## Quick start
@@ -182,7 +189,7 @@ mig observe --source ./old-codebase --target ./new-codebase --lang python --targ
 # 2. Migrate mode — run the autonomous loop
 mig migrate --source ./old-codebase --target ./new-codebase --lang python --target-lang typescript
 
-# 3. Eval mode — run against a test set
+# 3. List the cases of a test set (it does not run them yet)
 mig eval --testset tests/cases.yaml
 
 # 4. Inspect the code property graph
@@ -196,6 +203,8 @@ mig traces --run-id <run_id> --step translate   # filter by step
 
 Before running `migrate`:
 
+- Set an API key (see [API key setup](#api-key-setup)). Your source code is sent
+  to that provider.
 - Docker must be running. The first use of a target language builds its image,
   which takes a minute or more and needs the network.
 - The target must have tests, in the form listed under [Languages](#languages),
@@ -254,31 +263,29 @@ To check the toolchains themselves: `MIG_DOCKER_TESTS=cobol,java pytest tests/te
 
 ## Configuration
 
-See `config.yaml` for all options:
+See `config.yaml` for all options. The main ones:
 
-- **Neo4j** connection (optional — in-memory fallback by default)
 - **Models**: provider, model name, temperature, max tokens, API key, base URL
   per tier (cheap, strong, embedding)
 - **Retrieval**: `dense_weight`, `bm25_weight`, `top_k_hybrid` (20),
   `top_k_rerank` (5), `graph_expansion_depth` (1), `context_budget_tokens` (12000)
-- **Orchestration**: `max_retries` (3), `retry_escalation_model` (true),
-  `parallel_leaves` (false), `max_workers` (4, recommended 8)
+- **Orchestration**: `max_retries` (3), `retry_escalation_model` (true)
 - **Review**: `enabled` (true), `model_tier` (strong). When disabled, the rule
   checks still run
 - **Sandbox**: `mode` (docker), `require_tests` (true), `memory` (3g), `cpus` (2),
   `timeout_seconds` (120), `network` (false), `env_vars`
-- **Risk policy**: `high_risk_patterns`, `require_approval` (true),
-  `auto_merge_low_risk` (false)
-- **Eval**: test set path, metrics list
-- **Observability**: `trace_dir` (traces/), `log_level` (INFO), `mask_secrets` (true)
+- **Risk policy**: `require_approval` (true)
+- **Observability**: `trace_dir` (traces/), `mask_secrets` (true)
 
-### Parallelism tradeoff
+These settings are accepted but have no effect yet: `neo4j`, `parallel_units`,
+`high_risk_patterns`, `auto_merge_low_risk`, `eval` and `log_level`.
 
-Parallelism (`parallel_leaves=True`) processes independent topo levels
-concurrently for throughput, but reduces mid-run learning effectiveness —
-later units in the same wave can't reuse mappings from earlier ones. The V1
-sweep showed `max_workers=8` as the sweet spot. See
-`experiments/RESULTS_v1_verify.md` for the full batch-size sweep.
+### Parallelism
+
+`OrchestrationGraph(parallel_leaves=True, max_workers=8)` processes independent
+units at the same time. Do not use it for real migrations yet: the workers share
+one staging copy, and units that depend on each other in a cycle are escalated.
+It also reduces learning within a run (see [Experiments](#experiments)).
 
 ### API key setup
 
@@ -302,13 +309,14 @@ export GROQ_API_KEY=gsk_...
 # Together AI
 export TOGETHER_API_KEY=...
 
-# Ollama / vLLM / LM Studio — no key needed, just a running server
+# Ollama / vLLM / LM Studio — a running server, plus `api_key: local` in config.yaml
 # Ollama:  brew install ollama && ollama pull qwen2.5-coder:7b
 # vLLM:    python -m vllm.entrypoints.openai.api_server --model my-model
 ```
 
-Or add `api_key: sk-...` under each model tier in `config.yaml`. Without a key,
-the system falls back to mock LLM/embedding clients (used by tests).
+Or add `api_key: sk-...` under each model tier in `config.yaml`. Without a
+usable key the client silently switches to a mock model, and every unit ends up
+"not migrated" because the proposals change no files.
 
 ### Using Google Gemini
 
@@ -330,16 +338,20 @@ models:
 
 ```yaml
 # config.yaml — Ollama example (free, runs locally)
+# api_key can be any text, but without it the mock model is used
 models:
   cheap:
     provider: ollama
     model: qwen2.5-coder:7b
+    api_key: local
   strong:
     provider: ollama
     model: llama3.1:70b
+    api_key: local
   embedding:
     provider: ollama
     model: nomic-embed-text
+    api_key: local
 ```
 
 See `config.yaml` for more provider examples (Gemini, Anthropic, Groq, Together, vLLM).
@@ -355,7 +367,7 @@ src/migrator/
   gates.py              # Deterministic risk assessment + approval gates
   analyzer.py           # Splits source files into units and finds relations
   observability.py      # Trace logging with secret masking + disk inspection
-  cli.py                # CLI: observe, migrate, eval, graph, traces
+  cli.py                # CLI: observe, migrate, languages, eval, graph, traces
   graph/
     code_graph.py       # Code property graph + translation memory (in-memory / Neo4j)
     store.py            # Saves and loads graph_state.json
@@ -370,9 +382,9 @@ src/migrator/
     coder.py            # LLM translation with injection-hardened fencing
     executor.py         # Sandboxed execution
     code_reviewer.py    # Reviews each proposal before it is applied
-    reviewer.py         # Records mappings, checks approval gates
+    reviewer.py         # Records accepted mappings
   orchestration/
-    graph.py            # Control flow: cache → retrieve → translate → verify → record
+    graph.py            # Control flow: retrieve → translate → review → verify → write → record
   sandbox/
     verifier.py         # Compile + typecheck + tests (fail-closed)
     runner.py           # Runs commands in Docker (or locally)
@@ -403,8 +415,8 @@ experiments/
 
 ## Verification (V1–V6)
 
-All improvements were verified with tests that would FAIL if the claim were
-false. No invariants were weakened.
+Each claim has a test or experiment. V1 used a fake model and a verifier that
+always passes, so it says nothing about running real compilers in parallel.
 
 | Item | Claim | Status |
 |---|---|---|
@@ -423,13 +435,31 @@ false. No invariants were weakened.
 | `cold_start_parallel.py` | P5: Parallelism impact on mid-run learning metrics | See `RESULTS_v1_parallel.md` |
 | `cold_start_v1_verify.py` | V1: Correctness (serial vs parallel) + batch-size sweep (1/4/8/16/50) | See `RESULTS_v1_verify.md` |
 
-Key findings:
-- Cold-start curve shows mapping hit rate climbing from ~0% to >60% after
-  ~15 units, confirming mid-run learning works.
-- Parallelism preserves correctness but reduces mapping-hit rate by ~15-20%
-  at high worker counts due to reduced learning transfer within waves.
-- `max_workers=8` is the recommended sweet spot (throughput gain with
-  minimal learning regression).
+Key findings, all with a mock model and an always-pass verifier:
+
+- **Learning works, gradually**: from the first to the last 25 of 400 units, the
+  cache-hit rate rose from 0.12 to 0.44 and model calls per unit fell from 0.88
+  to 0.56.
+- **Parallelism costs some learning**: with 50 workers the overall cache-hit rate
+  fell from 0.36 to 0.32, and mapping hits for near-duplicates from 0.85 to 0.74.
+  With 8 workers the loss was about 0.01.
+
+The saved mapping-hit figures predate a change in how context is looked up.
+Rerunning `cold_start_curve.py` now gives 0.64 overall instead of 0.32.
+
+## Known limitations
+
+- **No run with a real model yet**, so quality, cost and speed are unknown.
+- **The whole test suite runs after every unit.** Tests that need code which is
+  not migrated yet make earlier units fail.
+- **Large files** go to a human instead of being split further, for languages
+  that are migrated one file at a time.
+- **Third-party packages** must already be in the target: the sandbox is offline.
+- **Claude**: the model names in the `config.yaml` examples are retired, and the
+  client always sends `temperature`, which models from Claude 4.7 on reject.
+- **Two servers of the same provider type**: both tiers use the first `base_url`.
+- **Unlisted models** get a rough default price, so their cost is only a guess.
+- **`graph_state.json` from earlier versions** is refused; run `mig observe` again.
 
 ## Tech stack
 
@@ -439,8 +469,9 @@ Key findings:
 - **Anthropic SDK** (optional, for Claude models)
 - **NumPy** for dense vector similarity
 - **Rich** for CLI output, **Click** for CLI framework
-- **PyYAML** for configuration, **Jinja2** for prompt templating
-- **Neo4j** (optional, for persistent graph storage)
+- **PyYAML** for configuration
+- **tree-sitter** for splitting source files
+- **Docker** for the sandbox
 - **pytest** for testing (286 passing, no API key needed)
 
 ## License
