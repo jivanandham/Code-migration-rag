@@ -85,10 +85,30 @@ orchestration:
   retry_escalation_model: true   # escalate to strong model on retry
   parallel_units: false          # sequential by default (dependency order)
 
+# Second agent that checks every proposal before anything is written.
+# For an independent opinion, put cheap and strong on different models.
+review:
+  enabled: true
+  model_tier: strong             # cheap | strong
+
 sandbox:
+  mode: docker                   # docker | local (local is NOT isolated)
+  require_tests: true            # false accepts changes that only compile
   timeout_seconds: 120
+  build_timeout_seconds: 1800    # first use of a language builds its image
+  memory: 3g
+  cpus: 2
   network: false
-  env_vars: {}
+  env_vars: {}                   # passed to the container; nothing else is
+
+# Add a language, or change how one is checked. `mig languages` lists them.
+# languages:
+#   natural:
+#     extensions: [".nsp", ".nsn"]
+#     image: my-registry/natural:1       # or base / apt / setup to build one
+#     check: 'natcheck "$@"'             # gets the changed files
+#     test: ./run_tests.sh
+#     test_files: ["test_*.nsp"]
 
 risk_policy:
   high_risk_patterns:

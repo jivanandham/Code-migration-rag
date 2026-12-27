@@ -348,6 +348,8 @@ class CodeGraph:
             "signature": symbol.signature,
             "qualified_name": symbol.qualified_name,
         }
+        if symbol.code:
+            props["code"] = symbol.code
         if extra_props:
             props.update(extra_props)
         self._mem.add_node(GraphNode(id=node_id, label=symbol.kind.capitalize(), properties=props))
@@ -449,6 +451,26 @@ class CodeGraph:
         sorted_ids = self._mem.topological_sort(ids)
         id_to_symbol = {self._symbol_id(s): s for s in symbols}
         return [id_to_symbol[i] for i in sorted_ids if i in id_to_symbol]
+
+    def construct_of(self, symbol: SymbolRef) -> str:
+        """The text that identifies a unit in translation memory.
+
+        Uses the full source when known: two functions that share a signature
+        but differ in their bodies are different constructs."""
+        node = self.find_node(symbol)
+        code = node.properties.get("code", "") if node else ""
+        return code or symbol.code or symbol.signature or symbol.name
+
+    def link_relations(self, symbols: list[SymbolRef], relations: list[tuple[str, str, str]]) -> int:
+        """Add an edge for every relation whose two ends are known symbols
+        (matched on qualified name). Returns the number of edges added."""
+        by_name = {s.qualified_name: s for s in symbols if s.qualified_name and s.kind != "import"}
+        added = 0
+        for src, relation, tgt in dict.fromkeys(relations):
+            if src != tgt and src in by_name and tgt in by_name:
+                self.add_relation(by_name[src], by_name[tgt], relation)
+                added += 1
+        return added
 
     def find_node(self, symbol: SymbolRef | str) -> GraphNode | None:
         node_id = symbol if isinstance(symbol, str) else self._symbol_id(symbol)

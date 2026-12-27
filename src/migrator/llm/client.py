@@ -39,6 +39,40 @@ class LLMResponse(BaseModel):
     raw: Any = None
 
 
+class MalformedOutputError(LLMError):
+    """The model replied, but the reply cannot be used. Carries the response
+    so that its cost is still accounted for."""
+
+    def __init__(self, message: str, response: LLMResponse | None = None) -> None:
+        super().__init__(message, retryable=True)
+        self.response = response
+
+
+def parse_json_object(resp: LLMResponse) -> dict[str, Any]:
+    """Read the JSON object in a reply, ignoring code fences or prose around it."""
+    decoder = json.JSONDecoder(strict=False)  # allow raw newlines inside strings
+    error = "no JSON object found"
+    # The first brace may belong to the prose, so try a few candidates
+    start = resp.content.find("{")
+    for _ in range(5):
+        if start < 0:
+            break
+        try:
+            value, _end = decoder.raw_decode(resp.content, start)
+            if value:
+                return value
+        except json.JSONDecodeError as e:
+            error = str(e)
+            # A long failed parse is the real object, broken or cut off; do not
+            # go on to pick up some smaller object nested inside it
+            if e.pos - start > 40:
+                break
+        start = resp.content.find("{", start + 1)
+    raise MalformedOutputError(
+        f"Malformed JSON output ({error}): {resp.content[:200]!r}", response=resp,
+    )
+
+
 # ── Provider backends ────────────────────────────────────────────────────
 
 class _OpenAICompatBackend:
@@ -342,19 +376,7 @@ class LLMClient:
     ) -> tuple[dict[str, Any], LLMResponse]:
         """Structured output plus the full response (tokens/cost/latency)."""
         resp = self.complete(messages, model_tier=model_tier, max_retries=max_retries)
-        try:
-            return json.loads(resp.content), resp
-        except json.JSONDecodeError:
-            content = resp.content
-            if "```json" in content:
-                start = content.index("```json") + 7
-                end = content.index("```", start)
-                return json.loads(content[start:end]), resp
-            if "```" in content:
-                start = content.index("```") + 3
-                end = content.index("```", start)
-                return json.loads(content[start:end]), resp
-            raise LLMError(f"Malformed JSON output: {resp.content[:200]}", retryable=True)
+        return parse_json_object(resp), resp
 
     def _call(self, messages: list[dict[str, str]], cfg: ModelConfig, timeout: float) -> LLMResponse:
         backend = self._get_backend(cfg)

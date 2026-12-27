@@ -3,3 +3,4 @@ __pycache__/
 .pytest_cache/
 experiments/.traces_cold_start/
 experiments/.traces_m0/
+traces/
