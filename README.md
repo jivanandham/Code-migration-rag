@@ -5,7 +5,7 @@ retrieves context via graph-RAG (hybrid dense + BM25 + graph expansion + rerank)
 and autonomously migrates code units in dependency order with sandboxed
 verification, translation-memory caching, and approval gates.
 
-**Stats**: ~4,000 lines of source, ~2,200 lines of tests (113 passing),
+**Stats**: ~6,100 lines of source, ~3,300 lines of tests (286 passing),
 ~1,100 lines of experiments. Python 3.11+. MIT licensed.
 
 ## Architecture
@@ -27,9 +27,11 @@ verification, translation-memory caching, and approval gates.
 │    3. Early escalation (cold + high-risk → human, skip model)       │
 │    4. Retrieve (hybrid dense + BM25 + graph expansion + rerank)     │
 │    5. Translate (cheap/strong model, failure-feedback retries)      │
-│    6. Verify (sandboxed: compile + typecheck + tests — fail-closed) │
-│    7. Record mapping + index (mid-run learning for later units)     │
+│    6. Code review (second agent; rejected → back to step 5)         │
+│    7. Verify in a copy (compile + typecheck + tests — fail-closed)  │
 │    8. Approval gate (high-risk diffs → human)                       │
+│    9. Write to the target — the first time it is touched            │
+│   10. Record mapping + index (mid-run learning for later units)     │
 │  On exhaustion (max retries): escalate to human                     │
 └─────────────────────────────────────────────────────────────────────┘
 ```
@@ -72,11 +74,24 @@ verification, translation-memory caching, and approval gates.
   for idiomatic/ambiguous rewrites and retry escalation. Complexity classified
   by graph structure (neighbor count, edge count, unit kind).
 
-- **Sandboxed verification**: Compile + typecheck + tests in an isolated
-  sandbox with no network and no production credentials. **Fail-closed**: if
-  no verification command runs (missing compiler/test runner), the report is
-  unverified and MUST NOT pass. Auto-detects TypeScript (`tsc --noEmit` +
-  `jest`), Python (`py_compile` + `pytest`), and Go (`go build` + `go test`).
+- **One agent changes, another checks**: The Coder proposes; the Code Reviewer
+  compares the proposal with the original source and the current target file
+  before anything is applied. Rejections go back to the Coder with the reasons.
+  A missing, malformed or contradictory verdict never counts as approval. The
+  reviewer can only stop a change: tests and approval gates still apply.
+  Use different models for `cheap` and `strong` to get a more independent check.
+
+- **Docker sandbox**: Compile and tests run in a throwaway copy of the target,
+  in a container with no network, no host environment variables (so no API keys),
+  a read-only system, no privileges, and memory, CPU, process and time limits.
+  The target is written only after review, tests and approval, and never outside
+  its own directory. `sandbox.mode: local` skips the container and is not
+  isolated. **Fail-closed**: code
+  that could not be checked, or a target without tests, does not pass.
+
+- **Any language to any language**: 89 source languages, from COBOL,
+  Fortran, RPG and VB6 to Rust and Kotlin, and 32 target languages with a tested
+  toolchain. Others can be added in `config.yaml`. See [Languages](#languages).
 
 - **Approval gates**: High-risk diffs (public API, deletions, schema, auth,
   dependency bumps) require human approval before merge. Risk assessment is
@@ -125,7 +140,8 @@ verification, translation-memory caching, and approval gates.
 | Workflow state (persistable) | `migrator/state.py` |
 | Trace logging + disk inspection | `migrator/observability.py` |
 | Observation layer (human migrations) | `migrator/observe/observer.py` |
-| Code analyzer (Python/TS) | `migrator/analyzer.py` |
+| Language table | `migrator/languages.py` |
+| Code analyzer (all languages) | `migrator/analyzer.py` |
 | Tool contracts (read/write/gate) | `migrator/tools/` |
 | Evaluation metrics | `migrator/eval/evaluator.py` |
 | CLI entry point | `migrator/cli.py` |
@@ -148,7 +164,8 @@ verification, translation-memory caching, and approval gates.
 | **Planner** | Topological sort + complexity classification | Leaves first (bottom-up strangler-fig); classifies mechanical vs idiomatic by graph structure |
 | **Retriever** | Hybrid retrieval + mid-run indexing | Dense + BM25 + graph expansion; incrementally indexes new mappings so later units benefit |
 | **Coder** | LLM translation | Routes to cheap/strong model; wraps all retrieved content in injection-proof fences; returns typed `PatchProposal` |
-| **Executor** | Sandboxed verification | Applies proposal in isolated sandbox; runs compile + typecheck + tests; fail-closed if no checks execute |
+| **Code Reviewer** | Checks each proposal before it is applied | Rule checks (paths, empty or lost files), then an independent model review; fail-closed |
+| **Executor** | Staged verification | Applies proposal to a throwaway copy of the target; runs compile + typecheck + tests; fail-closed if no checks execute |
 | **Reviewer** | Records mappings | Creates `Mapping` from accepted proposal + test report; records into graph for future reuse |
 
 ## Quick start
@@ -156,7 +173,7 @@ verification, translation-memory caching, and approval gates.
 ```bash
 pip install -e ".[dev]"
 
-# Run the test suite (114 tests, no API key needed — uses mock LLMs)
+# Run the test suite (286 tests, no API key needed — uses mock LLMs)
 python -m pytest tests/ -v
 
 # 1. Observe mode — record your migrations to build the graph + memory
@@ -177,6 +194,64 @@ mig traces --run-id <run_id>    # show all steps for a run
 mig traces --run-id <run_id> --step translate   # filter by step
 ```
 
+Before running `migrate`:
+
+- Docker must be running. The first use of a target language builds its image,
+  which takes a minute or more and needs the network.
+- The target must have tests, in the form listed under [Languages](#languages),
+  or a `run_tests.sh`. Set `sandbox.require_tests: false` to accept changes that
+  only compile. Project files such as `go.mod`, `Cargo.toml` or a `.csproj` must
+  already exist, with third-party packages available offline.
+- High-risk changes are shown as a diff and need your approval in the terminal.
+  Without a terminal they are not written; the proposals are kept in
+  `traces/state/`.
+
+## Languages
+
+`mig languages` prints the full list. Names are case-insensitive and common
+aliases work (`c++`, `f77`, `vb`, `golang`).
+
+```bash
+mig migrate --source ./mainframe --target ./java-app --lang cobol --target-lang java
+```
+
+**From**: every listed language. Python, TypeScript, JavaScript, C, C++, Java,
+Kotlin, Scala, Swift, Go, Rust, Ruby, PHP, Lua, Fortran and Objective-C are split
+into functions and classes. Other languages, and files that do not parse, are
+migrated one whole file at a time. A file larger than
+`retrieval.context_budget_tokens` is handed to a human, so raise that (and
+`max_tokens`) for large legacy programs, or split the file first.
+
+**To**: the languages below. A test is a file of the given name; where no test
+framework is named, it is a program that exits non-zero on failure.
+
+| Target | Tests |
+|---|---|
+| Python | `test_*.py` (pytest) |
+| JavaScript, TypeScript | `*.test.*`, `*.spec.*` (the project's jest or vitest, else `node --test`) |
+| Java, Kotlin | `*Test.java`, `*Test.kt` (JUnit 5) |
+| C#, VB.NET, F# | a console project named `*Test.csproj` / `.vbproj` / `.fsproj` |
+| Go, Rust, Swift, Dart | `*_test.go`; `cargo test`; `test_*.swift` or `swift test`; `test_*.dart` |
+| PHP, Perl, Ruby | `*Test.php` (PHPUnit); `*.t` (prove); `test_*.rb` (minitest) |
+| Erlang, Elixir | `*_tests.erl` (EUnit); `*_test.exs` (ExUnit) |
+| Scala, Haskell, OCaml | `*Test.scala`; `Test*.hs`; `test_*.ml` |
+| C, C++, COBOL, Fortran, Pascal, Ada, Lua, Shell, R, Julia, Common Lisp, Tcl | `test_*.<ext>` |
+
+**Adding a language**: give it extensions, and a toolchain if it is a target.
+
+```yaml
+languages:
+  natural:
+    extensions: [".nsp"]
+    image: my-registry/natural:1     # or base / apt / setup to build one
+    check: 'natcheck "$@"'           # gets the changed files
+    test: ./run_tests.sh
+    test_files: ["test_*.nsp"]
+```
+
+To check the toolchains themselves: `MIG_DOCKER_TESTS=cobol,java pytest tests/test_sandbox_docker.py`
+(`all` runs every language).
+
 ## Configuration
 
 See `config.yaml` for all options:
@@ -188,7 +263,10 @@ See `config.yaml` for all options:
   `top_k_rerank` (5), `graph_expansion_depth` (1), `context_budget_tokens` (12000)
 - **Orchestration**: `max_retries` (3), `retry_escalation_model` (true),
   `parallel_leaves` (false), `max_workers` (4, recommended 8)
-- **Sandbox**: `timeout_seconds` (120), `network` (false), `env_vars`
+- **Review**: `enabled` (true), `model_tier` (strong). When disabled, the rule
+  checks still run
+- **Sandbox**: `mode` (docker), `require_tests` (true), `memory` (3g), `cpus` (2),
+  `timeout_seconds` (120), `network` (false), `env_vars`
 - **Risk policy**: `high_risk_patterns`, `require_approval` (true),
   `auto_merge_low_risk` (false)
 - **Eval**: test set path, metrics list
@@ -272,13 +350,15 @@ See `config.yaml` for more provider examples (Gemini, Anthropic, Groq, Together,
 src/migrator/
   contracts.py          # Typed hand-offs (PatchProposal, Mapping, TestReport, ...)
   config.py             # Config loader
+  languages.py          # Language table: extensions, notes, Docker toolchains
   state.py              # Workflow state (persistable, crash-resumable)
   gates.py              # Deterministic risk assessment + approval gates
-  analyzer.py           # Symbol/relation extraction (Python, TypeScript)
+  analyzer.py           # Splits source files into units and finds relations
   observability.py      # Trace logging with secret masking + disk inspection
   cli.py                # CLI: observe, migrate, eval, graph, traces
   graph/
     code_graph.py       # Code property graph + translation memory (in-memory / Neo4j)
+    store.py            # Saves and loads graph_state.json
   retrieval/
     hybrid.py           # Weighted RRF, BM25, dense, graph expansion, rerank
     harness.py          # Retrieval eval harness (recall@k, MRR)
@@ -289,11 +369,14 @@ src/migrator/
     retriever_agent.py  # Wraps hybrid retrieval + mid-run indexing
     coder.py            # LLM translation with injection-hardened fencing
     executor.py         # Sandboxed execution
+    code_reviewer.py    # Reviews each proposal before it is applied
     reviewer.py         # Records mappings, checks approval gates
   orchestration/
     graph.py            # Control flow: cache → retrieve → translate → verify → record
   sandbox/
     verifier.py         # Compile + typecheck + tests (fail-closed)
+    runner.py           # Runs commands in Docker (or locally)
+    workspace.py        # Staging copy, path checks, writes to the target
   observe/
     observer.py         # Records human migrations into graph + memory
   eval/
@@ -305,6 +388,8 @@ tests/
   test_contracts.py     test_graph.py       test_retrieval.py    test_gates.py
   test_analyzer.py      test_state.py       test_observability.py test_orchestration.py
   test_observe.py       test_tools.py       test_eval.py         test_improvements.py
+  test_cli_migrate.py   test_code_reviewer.py test_retries.py
+  test_languages.py     test_sandbox_docker.py
   cases.yaml            # Eval test cases
 
 experiments/
@@ -356,7 +441,7 @@ Key findings:
 - **Rich** for CLI output, **Click** for CLI framework
 - **PyYAML** for configuration, **Jinja2** for prompt templating
 - **Neo4j** (optional, for persistent graph storage)
-- **pytest** for testing (113 passing, 1 skipped, no API key needed)
+- **pytest** for testing (286 passing, no API key needed)
 
 ## License
 

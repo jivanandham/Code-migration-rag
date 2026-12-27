@@ -66,7 +66,7 @@ def test_orchestration_full_loop(tmp_path):
     gate = ApprovalGate(require_approval=False)
     state_store = StateStore()
     trace_logger = TraceLogger(trace_dir=str(tmp_path / "traces"), mask=True)
-    sandbox = SandboxVerifier(SandboxConfig(), target_dir=str(tmp_path / "sandbox"))
+    sandbox = SandboxVerifier(SandboxConfig(mode="local"), target_dir=str(tmp_path / "sandbox"))
 
     # Mock LLM client
     class MockModel:

@@ -208,7 +208,7 @@ class Retriever:
         top_code = self._rerank_code(code_results, unit_code)
         top_mappings = mapping_results[:self.top_k_rerank]
         # 5. Build context within budget
-        ctx = self._build_context(unit, top_code, top_mappings, neighbors, neighbor_code)
+        ctx = self._build_context(unit, top_code, top_mappings, neighbors, neighbor_code, unit_code)
         return ctx
 
     def _hybrid_code_search(self, query: str, unit: SymbolRef) -> list[tuple[int, float]]:
@@ -263,13 +263,29 @@ class Retriever:
         mappings: list[Mapping],
         neighbors: list[GraphNode],
         neighbor_code: list[str],
+        unit_code: str = "",
     ) -> RetrievedContext:
-        source_code = ""
+        # The source is the unit's own code. Search hits are other units, so
+        # they are context; they stand in for the source only when it is unknown.
+        source_code = unit_code
+        # Trimming edits mappings; work on copies so the stored ones stay whole
+        mappings = [m.model_copy() for m in mappings]
         scores: dict[str, float] = {}
+        shown = {self.graph._symbol_id(unit)} | {n.id for n in neighbors}
         for doc_id, score in code_results:
-            if doc_id < len(self._code_docs):
+            if doc_id >= len(self._code_docs):
+                continue
+            scores[f"code_{doc_id}"] = score
+            symbol = self._doc_symbols[doc_id]
+            if not unit_code:
                 source_code += self._code_docs[doc_id] + "\n\n"
-                scores[f"code_{doc_id}"] = score
+            elif symbol is None or self.graph._symbol_id(symbol) not in shown:
+                name = symbol.name if symbol else ""
+                neighbor_code.append(f"// Similar code: {name}\n{self._code_docs[doc_id]}")
+        node = self.graph.find_node(unit)
+        imports = node.properties.get("file_imports", "") if node else ""
+        if imports and unit_code:
+            neighbor_code.insert(0, f"// Imports of {unit.file_path}\n{imports}")
 
         budget = self.context_budget_tokens
         if not _HAS_TIKTOKEN:
@@ -277,8 +293,9 @@ class Retriever:
 
         # Cap to context budget with a 3-phase trim strategy:
         # Phase 1: Drop neighbors above the floor (min_neighbors)
-        # Phase 2: Truncate source + neighbor code bodies to proportional shares
-        # Phase 3: Truncate mapping tails if still over
+        # Phase 2: Truncate neighbor code bodies to proportional shares
+        # Phase 3: Truncate mapping tails, then drop mappings, if still over
+        # Phase 4: Truncate the source
         # Final:   Hard-truncate guarantee — the loop CANNOT exit over budget.
 
         def _recount() -> int:
@@ -325,25 +342,6 @@ class Retriever:
                     source_truncated = True
             total_tokens = _recount()
 
-        # Phase 2b: Truncate source code (keep head + tail, never drop entirely)
-        if total_tokens > budget and source_code:
-            overflow = total_tokens - budget
-            source_tokens = estimate_tokens(source_code)
-            # Allocate: cut at least `overflow` tokens from source
-            target_source_tokens = max(source_tokens - overflow, 25)
-            ratio = len(source_code) / max(1, source_tokens)
-            target_chars = max(100, int(target_source_tokens * ratio))
-            if len(source_code) > target_chars:
-                head = max(40, target_chars * 2 // 3)
-                tail = max(20, target_chars // 3)
-                source_code = (
-                    source_code[:head]
-                    + "\n# ... [truncated for context budget] ...\n"
-                    + source_code[-tail:]
-                )
-                source_truncated = True
-            total_tokens = _recount()
-
         # Phase 3: Truncate mapping tails if still over
         if total_tokens > budget and mappings:
             overflow = total_tokens - budget
@@ -366,6 +364,32 @@ class Retriever:
                     mappings_truncated = True
                     total_tokens = _recount()
                     overflow = total_tokens - budget
+
+        # Phase 3b: Drop the weakest mappings before touching the source
+        while total_tokens > budget and mappings:
+            mappings.pop()
+            mappings_truncated = True
+            total_tokens = _recount()
+
+        # Phase 4: Truncate source code (keep head + tail, never drop entirely).
+        # Last, because a unit cannot be translated correctly from partial source.
+        if total_tokens > budget and source_code:
+            overflow = total_tokens - budget
+            source_tokens = estimate_tokens(source_code)
+            # Allocate: cut at least `overflow` tokens from source
+            target_source_tokens = max(source_tokens - overflow, 25)
+            ratio = len(source_code) / max(1, source_tokens)
+            target_chars = max(100, int(target_source_tokens * ratio))
+            if len(source_code) > target_chars:
+                head = max(40, target_chars * 2 // 3)
+                tail = max(20, target_chars // 3)
+                source_code = (
+                    source_code[:head]
+                    + "\n# ... [truncated for context budget] ...\n"
+                    + source_code[-tail:]
+                )
+                source_truncated = True
+            total_tokens = _recount()
 
         # Final guarantee: if STILL over budget, hard-truncate source to fit
         if total_tokens > budget and source_code:

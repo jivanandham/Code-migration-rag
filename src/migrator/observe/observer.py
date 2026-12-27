@@ -11,10 +11,14 @@ import difflib
 from pathlib import Path
 from typing import Any
 
-from ..analyzer import CodeAnalyzer
+from ..analyzer import CodeAnalyzer, read_source
 from ..contracts import Mapping, SymbolRef
 from ..graph.code_graph import CodeGraph
 from ..llm.client import EmbeddingClient
+
+
+def _file_key(path: Path) -> str:
+    return path.stem.lower().replace("-", "").replace("_", "")
 
 
 class MigrationObserver:
@@ -52,13 +56,13 @@ class MigrationObserver:
         src_files = self._collect_source_files(source_path)
         tgt_files = self._collect_source_files(target_path, self._target_analyzer)
 
-        # Match by filename (without extension)
+        # Match by filename, ignoring extension, case, - and _
         tgt_by_name: dict[str, Path] = {}
         for f in tgt_files:
-            tgt_by_name[f.stem] = f
+            tgt_by_name[_file_key(f)] = f
 
         for src_file in src_files:
-            tgt_file = tgt_by_name.get(src_file.stem)
+            tgt_file = tgt_by_name.get(_file_key(src_file))
             if tgt_file:
                 mapping = self._create_mapping_from_files(src_file, tgt_file)
                 if mapping:
@@ -78,8 +82,8 @@ class MigrationObserver:
         """Record a single file migration as a mapping."""
         src_path = Path(source_file)
         tgt_path = Path(target_file)
-        source_code = src_path.read_text() if src_path.exists() else ""
-        target_code = tgt_path.read_text() if tgt_path.exists() else ""
+        source_code = read_source(src_path) if src_path.exists() else ""
+        target_code = read_source(tgt_path) if tgt_path.exists() else ""
 
         mapping = Mapping(
             id=CodeGraph.make_mapping_id(source_code[:200], target_code[:200]),
@@ -106,32 +110,15 @@ class MigrationObserver:
         symbols, relations = analyzer.analyze_directory(dir_path)
         for sym in symbols:
             sym.language = language
-            self.graph.add_symbol(sym, extra_props={"code": sym.signature})
-        for src_name, relation, tgt_name in relations:
-            # Find symbols by name
-            src_nodes = [n for n in self.graph.all_nodes() if n.properties.get("name") == src_name]
-            tgt_nodes = [n for n in self.graph.all_nodes() if n.properties.get("name") == tgt_name]
-            if src_nodes and tgt_nodes:
-                self.graph.add_relation(
-                    src_nodes[0].id,
-                    tgt_nodes[0].id,
-                    relation,
-                )
+            self.graph.add_symbol(sym, extra_props={"code": sym.code or sym.signature})
+        self.graph.link_relations(symbols, relations)
 
     def _collect_source_files(self, dir_path: Path, analyzer: CodeAnalyzer | None = None) -> list[Path]:
-        a = analyzer or self._source_analyzer
-        extensions = a._extensions_for_language()
-        files: list[Path] = []
-        for ext in extensions:
-            for f in dir_path.rglob(f"*{ext}"):
-                if "node_modules" in str(f) or ".git" in str(f) or "__pycache__" in str(f):
-                    continue
-                files.append(f)
-        return files
+        return (analyzer or self._source_analyzer).source_files(dir_path)
 
     def _create_mapping_from_files(self, src_file: Path, tgt_file: Path) -> Mapping | None:
-        source_code = src_file.read_text()
-        target_code = tgt_file.read_text()
+        source_code = read_source(src_file)
+        target_code = read_source(tgt_file)
         if not source_code or not target_code:
             return None
 

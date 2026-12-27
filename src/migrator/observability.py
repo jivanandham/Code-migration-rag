@@ -48,6 +48,8 @@ class TraceLogger:
                 if entry.test_report:
                     entry.test_report.stdout = mask_secrets(entry.test_report.stdout)
                     entry.test_report.stderr = mask_secrets(entry.test_report.stderr)
+                    for test in entry.test_report.tests:
+                        test.message = mask_secrets(test.message)
             self._entries.append(entry)
             self._flush(entry)
 
@@ -86,7 +88,8 @@ class TraceLogger:
         return entry
 
     def _flush(self, entry: TraceEntry) -> None:
-        fname = f"{entry.run_id}_{entry.unit_id}_{entry.step}_{datetime.now().strftime('%H%M%S%f')}.json"
+        unit = re.sub(r"[^\w.@-]+", "-", entry.unit_id)[:120]
+        fname = f"{entry.run_id}_{unit}_{entry.step}_{datetime.now().strftime('%H%M%S%f')}.json"
         path = self.trace_dir / fname
         path.write_text(entry.model_dump_json(indent=2))
 

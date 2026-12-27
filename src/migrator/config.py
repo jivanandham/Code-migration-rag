@@ -52,11 +52,31 @@ class OrchestrationConfig:
 
 
 @dataclass
+class ReviewConfig:
+    """Code-review agent that checks each proposal before it is applied."""
+    enabled: bool = True
+    model_tier: str = "strong"
+
+    def __post_init__(self) -> None:
+        if self.model_tier not in ("cheap", "strong"):
+            raise ValueError(f"review.model_tier must be 'cheap' or 'strong', got {self.model_tier!r}")
+
+
+@dataclass
 class SandboxConfig:
+    mode: str = "docker"          # docker | local (local is not isolated)
+    require_tests: bool = True    # False accepts changes that only compile
     timeout_seconds: int = 120
+    build_timeout_seconds: int = 1800
+    memory: str = "3g"
+    cpus: float = 2
     network: bool = False
     env_vars: dict[str, str] = field(default_factory=dict)
     workdir: str = ""
+
+    def __post_init__(self) -> None:
+        if self.mode not in ("docker", "local"):
+            raise ValueError(f"sandbox.mode must be 'docker' or 'local', got {self.mode!r}")
 
 
 @dataclass
@@ -85,10 +105,12 @@ class Config:
     models: ModelsConfig = field(default_factory=ModelsConfig)
     retrieval: RetrievalConfig = field(default_factory=RetrievalConfig)
     orchestration: OrchestrationConfig = field(default_factory=OrchestrationConfig)
+    review: ReviewConfig = field(default_factory=ReviewConfig)
     sandbox: SandboxConfig = field(default_factory=SandboxConfig)
     risk_policy: RiskPolicy = field(default_factory=RiskPolicy)
     eval: EvalConfig = field(default_factory=EvalConfig)
     observability: ObservabilityConfig = field(default_factory=ObservabilityConfig)
+    languages: dict[str, dict[str, Any]] = field(default_factory=dict)  # see languages.register_custom
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> Config:
@@ -115,6 +137,8 @@ class Config:
             cfg.retrieval = RetrievalConfig(**raw["retrieval"])
         if "orchestration" in raw:
             cfg.orchestration = OrchestrationConfig(**raw["orchestration"])
+        if "review" in raw:
+            cfg.review = ReviewConfig(**raw["review"])
         if "sandbox" in raw:
             cfg.sandbox = SandboxConfig(**raw["sandbox"])
         if "risk_policy" in raw:
@@ -123,4 +147,5 @@ class Config:
             cfg.eval = EvalConfig(**raw["eval"])
         if "observability" in raw:
             cfg.observability = ObservabilityConfig(**raw["observability"])
+        cfg.languages = raw.get("languages") or {}
         return cfg

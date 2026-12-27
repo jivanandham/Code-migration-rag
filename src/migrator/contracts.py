@@ -24,6 +24,8 @@ class SymbolRef(BaseModel):
     language: str = ""
     signature: str = ""
     qualified_name: str = ""
+    parent: str = Field(default="", description="Enclosing symbol name; empty for top-level symbols")
+    code: str = Field(default="", repr=False, description="Full source text of the symbol")
 
 
 class Diff(BaseModel):
@@ -77,6 +79,10 @@ class RetrievedContext(BaseModel):
     graph_relations: list[dict[str, str]] = Field(default_factory=list)
     retrieval_scores: dict[str, float] = Field(default_factory=dict)
     token_count: int = 0
+    target_files: dict[str, str] = Field(
+        default_factory=dict,
+        description="Current contents of target files this unit may need to extend, by path",
+    )
 
 
 # ── Proposals and verification ───────────────────────────────────────────
@@ -95,6 +101,35 @@ class PatchProposal(BaseModel):
     tokens_out: int = 0
     cost: float = 0.0
     from_cache: bool = False
+
+
+class ReviewIssue(BaseModel):
+    """One problem the code reviewer found in a proposal."""
+    severity: str = Field(default="major", description="blocker | major | minor")
+    file_path: str = ""
+    description: str = ""
+
+
+class ReviewStatus(str, Enum):
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    ERROR = "error"  # no usable verdict — never treated as approval
+
+
+class ReviewReport(BaseModel):
+    """The code reviewer's verdict on a proposal, given before it is applied."""
+    status: ReviewStatus
+    issues: list[ReviewIssue] = Field(default_factory=list)
+    summary: str = ""
+    model_used: str = ""
+    prompt_version: str = ""
+    tokens_in: int = 0
+    tokens_out: int = 0
+    cost: float = 0.0
+
+    @property
+    def approved(self) -> bool:
+        return self.status == ReviewStatus.APPROVED
 
 
 class TestStatus(str, Enum):
@@ -147,6 +182,7 @@ class UnitState(BaseModel):
     retry_count: int = 0
     last_proposal: PatchProposal | None = None
     last_test_report: TestReport | None = None
+    last_review: ReviewReport | None = None
     confirmation_status: str = ""  # "pending" | "approved" | "rejected"
     cost_incurred: float = 0.0
     models_used: list[str] = Field(default_factory=list)
@@ -187,7 +223,7 @@ class TraceEntry(BaseModel):
     """A single trace event for observability."""
     run_id: str
     unit_id: str
-    step: str = Field(description="retrieve | translate | verify | review | record | escalate")
+    step: str = Field(description="retrieve | translate | code_review | verify | review | promote | record | escalate")
     timestamp: datetime = Field(default_factory=datetime.now)
     model: str = ""
     prompt_version: str = ""

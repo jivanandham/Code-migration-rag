@@ -23,14 +23,14 @@ class Reviewer:
         target_language: str = "",
     ) -> Mapping:
         """Record the accepted migration as a mapping in the translation memory."""
-        source_construct = proposal.unit.signature or proposal.unit.name
+        source_construct = self.graph.construct_of(proposal.unit)
         target_construct = ""
         for f in proposal.files_changed:
             if f.change_type != "delete":
                 target_construct += f.content + "\n"
 
         mapping = Mapping(
-            id=CodeGraph.make_mapping_id(source_construct, target_construct[:200]),
+            id=CodeGraph.make_mapping_id(source_construct, target_construct),
             source_construct=source_construct,
             target_construct=target_construct.strip(),
             source_symbol=proposal.unit,

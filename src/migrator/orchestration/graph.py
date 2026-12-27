@@ -4,10 +4,11 @@ The model proposes; surrounding code decides. Agentic reasoning is used only
 for the translation step; sequencing and gating are code.
 
 Graph:
-    Planner → Retriever → Coder → Executor
-                                    ├── on_pass → Reviewer → (approval gate) → merge
-                                    ├── on_fail → Coder (retry, max 3)
-                                    └── on_exhausted → escalate to human
+    Planner → Retriever → Coder → CodeReviewer → Executor (throwaway copy)
+                            ↑          │             ├── on_pass → approval gate → write to target → record
+                            ├──────────┘ rejected    │
+                            └────────────────────────┘ tests failed
+    Retries exhausted, or no usable review verdict → escalate to human
 """
 from __future__ import annotations
 
@@ -16,7 +17,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from typing import Callable
 
-from ..agents.coder import Coder
+from ..agents.code_reviewer import CodeReviewer
+from ..agents.coder import Coder, suggest_target_path
 from ..agents.executor import Executor
 from ..agents.planner import Planner
 from ..agents.retriever_agent import RetrieverAgent
@@ -28,13 +30,17 @@ from ..contracts import (
     MigrationState,
     PatchProposal,
     RetrievedContext,
+    ReviewReport,
+    ReviewStatus,
     SymbolRef,
     TestReport,
     UnitState,
     UnitStatus,
 )
 from ..gates import ApprovalGate
+from ..llm.client import LLMError, MalformedOutputError
 from ..observability import TraceLogger
+from ..sandbox.workspace import TargetWorkspace
 from ..state import StateStore
 
 
@@ -61,6 +67,8 @@ class OrchestrationGraph:
         target_language: str = "",
         parallel_leaves: bool = False,
         max_workers: int = 4,
+        code_reviewer: CodeReviewer | None = None,
+        workspace: TargetWorkspace | None = None,
     ) -> None:
         self.planner = planner
         self.retriever = retriever
@@ -76,6 +84,10 @@ class OrchestrationGraph:
         self.target_language = target_language
         self.parallel_leaves = parallel_leaves
         self.max_workers = max_workers
+        self.code_reviewer = code_reviewer
+        # Where accepted patches are written. Without one, nothing is written.
+        self.workspace = workspace
+        self._targets_of: dict[str, set[str]] = {}  # source file -> target files written for it
 
     def run(
         self,
@@ -181,6 +193,13 @@ class OrchestrationGraph:
         # reused, not re-generated. Verification still runs — tests stay the
         # ground truth even for cached patches.
         cached = self._try_cache(unit, run_id)
+        if cached is not None and self.code_reviewer is not None:
+            review_ctx = RetrievedContext(
+                unit=unit, source_code=self.planner.graph.construct_of(unit),
+                target_files=self._current_target_files(unit),
+            )
+            if not self._review(unit, review_ctx, cached, run_id).approved:
+                cached = None
         if cached is not None:
             report = self._verify(cached, run_id, unit_id)
             self._record_mapping_outcomes(cached, report)
@@ -196,10 +215,19 @@ class OrchestrationGraph:
         from ..retrieval.hybrid import estimate_tokens
         node = self.planner.graph.find_node(unit)
         original_code = node.properties.get("code", "") if node else ""
-        source_tokens = estimate_tokens(original_code or ctx.source_code)
+        ctx.target_files = self._current_target_files(unit)
+        source_tokens = estimate_tokens(original_code or ctx.source_code) + sum(
+            estimate_tokens(c) for c in ctx.target_files.values()
+        )
         budget = getattr(self.retriever, "retriever", self.retriever).context_budget_tokens
-        if source_tokens > budget:
-            self._escalate(unit, run_id, [f"Oversized unit: source code ({source_tokens} tokens) exceeds budget ({budget} tokens)"])
+        if source_tokens > budget or original_code.strip() not in ctx.source_code:
+            # Never translate from truncated source: the rest would be lost
+            self._escalate(
+                unit, run_id,
+                [f"Oversized unit: source and target code ({source_tokens} tokens) does not fit the budget ({budget} tokens); "
+                 "raise retrieval.context_budget_tokens or split the file"],
+                prefix="Early escalation",
+            )
             return
 
         # Similarity-tier reuse: prepend close-but-not-identical mappings as
@@ -225,12 +253,47 @@ class OrchestrationGraph:
             model_tier = "strong"
 
         last_report: TestReport | None = None
+        last_review: ReviewReport | None = None
+        last_error = ""
+        problem = ""  # why the latest attempt failed, for the human who takes over
         for attempt in range(self.max_retries):
             # Escalate to strong model on retry
             if attempt > 0 and self.retry_escalation_model:
                 model_tier = "strong"
 
-            proposal = self._translate(unit, ctx, model_tier, run_id, attempt, previous_failure=last_report)
+            try:
+                proposal = self._translate(
+                    unit, ctx, model_tier, run_id, attempt,
+                    previous_failure=last_report, previous_review=last_review,
+                    previous_error=last_error,
+                )
+            except MalformedOutputError as e:
+                # Costs this unit an attempt, never the whole run. Earlier test
+                # or review feedback still applies, so it is kept.
+                last_error = str(e)[:500]
+                problem = "unusable model reply"
+                self._log_unusable_reply(unit, e, model_tier, run_id, attempt)
+                continue
+            except LLMError as e:
+                # The client already retried; another attempt would fail as well
+                self._escalate(unit, run_id, [str(e)[:300]], prefix="Model call failed")
+                return
+            last_error = ""
+            # A second agent checks the change before anything is applied
+            last_report = last_review = None
+            if self.code_reviewer is not None:
+                review = self._review(unit, ctx, proposal, run_id)
+                if not review.approved:
+                    self.state.update_unit(
+                        run_id, unit_id, retry_count=attempt + 1, last_proposal=proposal,
+                    )
+                    if review.status == ReviewStatus.ERROR:
+                        self._escalate(unit, run_id, [review.summary], prefix="Code review unavailable")
+                        return
+                    last_review = review
+                    problem = "rejected by code review"
+                    continue
+
             report = self._verify(proposal, run_id, unit_id)
             self._record_mapping_outcomes(proposal, report)
 
@@ -240,6 +303,7 @@ class OrchestrationGraph:
 
             # Record failed attempt; feed the failure back into the next retry
             last_report = report
+            problem = "verification failed"
             self.state.update_unit(
                 run_id, unit_id,
                 retry_count=attempt + 1,
@@ -248,11 +312,11 @@ class OrchestrationGraph:
             )
 
         # Retries exhausted — escalate to human
-        self._on_exhausted(unit, run_id)
+        self._on_exhausted(unit, run_id, problem)
 
     def _try_cache(self, unit: SymbolRef, run_id: str) -> PatchProposal | None:
         """Exact-match translation-memory lookup — skip the model call entirely."""
-        source_construct = unit.signature or unit.name
+        source_construct = self.planner.graph.construct_of(unit)
         mapping = self.reviewer.graph.find_exact_mapping(
             source_construct,
             source_language=self.source_language,
@@ -261,7 +325,7 @@ class OrchestrationGraph:
         if mapping is None:
             return None
         raw_diffs = mapping.metadata.get("files_changed") or []
-        if not raw_diffs:
+        if not raw_diffs or not self._can_replay(mapping, unit, raw_diffs):
             return None  # nothing replayable
         unit_id = unit.qualified_name or unit.name
         self.tracer.log_step(
@@ -285,6 +349,60 @@ class OrchestrationGraph:
             from_cache=True,
         )
 
+    def _can_replay(self, mapping: Mapping, unit: SymbolRef, raw_diffs: list[dict]) -> bool:
+        """Whether replaying stored files is safe for the real target.
+
+        Stored diffs hold whole files at the paths of the original unit. For a
+        unit from another file they would go to the wrong place, and over an
+        existing file they would drop code added since. Such mappings still
+        reach the Coder as examples."""
+        if self.workspace is None:
+            return True
+        source = mapping.source_symbol
+        if source is None or source.file_path != unit.file_path:
+            return False
+        try:
+            return all(
+                self.workspace.read(d["file_path"]) in (None, d["content"]) for d in raw_diffs
+            )
+        except ValueError:
+            return False
+
+    def _current_target_files(self, unit: SymbolRef) -> dict[str, str]:
+        """Target files that already hold code from this unit's source file."""
+        if self.workspace is None:
+            return {}
+        paths = {suggest_target_path(unit.file_path, self.target_language)}
+        paths |= self._targets_of.get(unit.file_path, set())
+        files: dict[str, str] = {}
+        for path in sorted(p for p in paths if p):
+            content = self.workspace.read(path)
+            if content is not None:
+                files[path] = content
+        return files
+
+    def _review(
+        self, unit: SymbolRef, ctx: RetrievedContext, proposal: PatchProposal, run_id: str,
+    ) -> ReviewReport:
+        assert self.code_reviewer is not None
+        unit_id = unit.qualified_name or unit.name
+        review = self.code_reviewer.review(unit, ctx, proposal)
+        self.state.add_unit_cost(run_id, unit_id, review.cost, model=review.model_used)
+        self.state.update_unit(run_id, unit_id, last_review=review)
+        self.tracer.log_step(
+            run_id=run_id,
+            unit_id=unit_id,
+            step="code_review",
+            model=review.model_used,
+            prompt_version=review.prompt_version,
+            tokens_in=review.tokens_in,
+            tokens_out=review.tokens_out,
+            cost=review.cost,
+            result_summary=f"{review.status.value}: {review.summary}",
+            metadata={"issues": [i.model_dump() for i in review.issues]},
+        )
+        return review
+
     def _record_mapping_outcomes(self, proposal: PatchProposal, report: TestReport) -> None:
         """Feed verify outcomes back into mapping confidence (deterministic)."""
         for mu in proposal.mappings_used:
@@ -293,7 +411,8 @@ class OrchestrationGraph:
 
     def _retrieve(self, unit: SymbolRef, run_id: str) -> RetrievedContext:
         unit_id = unit.qualified_name or unit.name
-        ctx = self.retriever.retrieve(unit)
+        node = self.planner.graph.find_node(unit)
+        ctx = self.retriever.retrieve(unit, node.properties.get("code", "") if node else "")
         self.tracer.log_step(
             run_id=run_id,
             unit_id=unit_id,
@@ -311,10 +430,13 @@ class OrchestrationGraph:
         run_id: str,
         attempt: int,
         previous_failure: TestReport | None = None,
+        previous_review: ReviewReport | None = None,
+        previous_error: str = "",
     ) -> PatchProposal:
         unit_id = unit.qualified_name or unit.name
         proposal = self.coder.translate(
             unit, ctx, model_tier=model_tier, previous_failure=previous_failure,
+            previous_review=previous_review, previous_error=previous_error,
         )
         # Cost accounting: every model call is charged to the unit and run
         if proposal.cost or proposal.model_used:
@@ -332,6 +454,27 @@ class OrchestrationGraph:
             result_summary=f"Proposed {len(proposal.files_changed)} file(s), high_risk={proposal.high_risk}",
         )
         return proposal
+
+    def _log_unusable_reply(
+        self, unit: SymbolRef, error: MalformedOutputError, model_tier: str, run_id: str, attempt: int,
+    ) -> None:
+        unit_id = unit.qualified_name or unit.name
+        resp = error.response
+        model = f"{model_tier}:{resp.model}" if resp else model_tier
+        cost = resp.cost if resp else 0.0
+        self.state.add_unit_cost(run_id, unit_id, cost, model=model)
+        self.state.update_unit(run_id, unit_id, retry_count=attempt + 1)
+        self.tracer.log_step(
+            run_id=run_id,
+            unit_id=unit_id,
+            step="translate",
+            model=model,
+            tokens_in=resp.tokens_in if resp else 0,
+            tokens_out=resp.tokens_out if resp else 0,
+            cost=cost,
+            retries=attempt,
+            result_summary=f"Unusable reply: {error}",
+        )
 
     def _verify(self, proposal: PatchProposal, run_id: str, unit_id: str) -> TestReport:
         report = self.executor.execute(proposal)
@@ -354,23 +497,6 @@ class OrchestrationGraph:
     ) -> None:
         unit_id = unit.qualified_name or unit.name
 
-        # Review: record mapping into translation memory
-        mapping = self.reviewer.review_and_record(
-            proposal, report,
-            source_language=self.source_language,
-            target_language=self.target_language,
-        )
-        # Mid-run learning: index the new mapping immediately so later units
-        # in this run can retrieve it
-        if not proposal.from_cache:
-            self.retriever.index_mappings([mapping])
-        self.tracer.log_step(
-            run_id=run_id,
-            unit_id=unit_id,
-            step="record",
-            result_summary=f"Recorded mapping {mapping.id}: {mapping.construct_kind}",
-        )
-
         # Approval gate for high-risk diffs
         if self.reviewer.should_gate(proposal):
             approved, message = self.gate.check(proposal)
@@ -390,6 +516,35 @@ class OrchestrationGraph:
                 )
                 return
 
+        # Reviewed, tested and approved: only now does the target change
+        if self.workspace is not None:
+            self.workspace.promote(proposal.files_changed)
+            paths = [d.file_path for d in proposal.files_changed]
+            self._targets_of.setdefault(unit.file_path, set()).update(
+                d.file_path for d in proposal.files_changed if d.change_type != "delete"
+            )
+            self.tracer.log_step(
+                run_id=run_id, unit_id=unit_id, step="promote",
+                result_summary=f"Wrote {', '.join(paths)}",
+            )
+
+        # Review: record mapping into translation memory
+        mapping = self.reviewer.review_and_record(
+            proposal, report,
+            source_language=self.source_language,
+            target_language=self.target_language,
+        )
+        # Mid-run learning: index the new mapping immediately so later units
+        # in this run can retrieve it
+        if not proposal.from_cache:
+            self.retriever.index_mappings([mapping])
+        self.tracer.log_step(
+            run_id=run_id,
+            unit_id=unit_id,
+            step="record",
+            result_summary=f"Recorded mapping {mapping.id}: {mapping.construct_kind}",
+        )
+
         self.state.mark_migrated(run_id, unit_id)
         self.state.update_unit(
             run_id, unit_id,
@@ -405,7 +560,7 @@ class OrchestrationGraph:
         ctx: RetrievedContext,
     ) -> RetrievedContext:
         """Prepend close-but-not-identical mappings from the translation memory."""
-        source_construct = unit.signature or unit.name
+        source_construct = self.planner.graph.construct_of(unit)
         similar = self.reviewer.graph.find_similar_mappings(
             source_construct,
             source_language=self.source_language,
@@ -446,22 +601,25 @@ class OrchestrationGraph:
         high_risk, reasons = self.coder.risk_assessor.assess_unit(unit)
         return high_risk, reasons
 
-    def _escalate(self, unit: SymbolRef, run_id: str, reasons: list[str]) -> None:
+    def _escalate(
+        self, unit: SymbolRef, run_id: str, reasons: list[str],
+        prefix: str = "Early escalation: cold + high-risk",
+    ) -> None:
         unit_id = unit.qualified_name or unit.name
         self.state.mark_escalated(run_id, unit_id)
         self.tracer.log_step(
             run_id=run_id,
             unit_id=unit_id,
             step="escalate",
-            result_summary=f"Early escalation: cold + high-risk ({', '.join(reasons)})",
+            result_summary=f"{prefix} ({', '.join(reasons)})",
         )
 
-    def _on_exhausted(self, unit: SymbolRef, run_id: str) -> None:
+    def _on_exhausted(self, unit: SymbolRef, run_id: str, problem: str = "") -> None:
         unit_id = unit.qualified_name or unit.name
         self.state.mark_escalated(run_id, unit_id)
         self.tracer.log_step(
             run_id=run_id,
             unit_id=unit_id,
             step="escalate",
-            result_summary=f"Escalated to human after {self.max_retries} retries",
+            result_summary=f"Escalated to human after {self.max_retries} attempts; last: {problem}",
         )

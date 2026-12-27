@@ -129,7 +129,7 @@ def make_unit(name="foo", signature="def foo(): return 42"):
 # ── 1. Sandbox fail-closed ───────────────────────────────────────────────
 
 def test_sandbox_fails_closed_when_nothing_verifiable(tmp_path):
-    sandbox = SandboxVerifier(SandboxConfig(), target_dir=str(tmp_path / "sb"))
+    sandbox = SandboxVerifier(SandboxConfig(mode="local"), target_dir=str(tmp_path / "sb"))
     proposal = PatchProposal(
         unit=make_unit(),
         files_changed=[Diff(file_path="out.xyz", change_type="create", content="mystery")],
@@ -142,7 +142,7 @@ def test_sandbox_fails_closed_when_nothing_verifiable(tmp_path):
 
 
 def test_sandbox_verifies_python_and_passes(tmp_path):
-    sandbox = SandboxVerifier(SandboxConfig(), target_dir=str(tmp_path / "sb"))
+    sandbox = SandboxVerifier(SandboxConfig(mode="local"), target_dir=str(tmp_path / "sb"))
     proposal = PatchProposal(
         unit=make_unit(),
         files_changed=[
