@@ -52,6 +52,9 @@ class LocalRunner:
     def __init__(self, config: SandboxConfig) -> None:
         self.config = config
 
+    def check(self, language: Language) -> str:
+        return "Off in config.yaml: new code runs directly on this machine, without isolation"
+
     def prepare(self, language: Language) -> None:
         pass
 
@@ -74,15 +77,21 @@ class DockerRunner:
         self.config = config
         self._image = ""
 
-    def prepare(self, language: Language) -> None:
-        """Make sure Docker works and the language's image exists. Building it
-        needs the network; running it does not."""
-        toolchain = language.toolchain
-        if toolchain is None:
+    def check(self, language: Language) -> str:
+        """Whether Docker works, without building anything."""
+        if language.toolchain is None:
             raise SandboxError(f"{language.title} has no toolchain to verify code with.")
         self._docker(["version", "--format", "{{.Server.Version}}"], 30,
                      "Docker is not available. Start Docker, or set `sandbox.mode: local` "
                      "to run model-written code directly on this machine")
+        return "Docker is running. New code is compiled and tested in a container without network access"
+
+    def prepare(self, language: Language) -> None:
+        """Make sure Docker works and the language's image exists. Building it
+        needs the network; running it does not."""
+        self.check(language)
+        toolchain = language.toolchain
+        assert toolchain is not None
         if toolchain.image:
             if _execute(["docker", "image", "inspect", toolchain.image], 30).returncode != 0:
                 self._docker(["pull", toolchain.image], self.config.build_timeout_seconds,

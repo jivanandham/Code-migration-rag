@@ -5,7 +5,9 @@ Supports:
   - anthropic    (Claude models via anthropic SDK)
   - gemini       (Google Gemini models via google-genai SDK)
   - ollama       (local open models via Ollama's OpenAI-compatible API)
-  - openai-compat (generic OpenAI-compatible: vLLM, LM Studio, Together, Groq, etc.)
+  - vllm, lmstudio (local servers, OpenAI-compatible)
+  - groq, together (hosted open models)
+  - openai-compat (any other OpenAI-compatible server; needs a base_url)
 
 Wraps every model call like an unreliable dependency: timeouts, malformed
 output, rate limits all surface as exceptions that the orchestrator can retry.
@@ -15,7 +17,11 @@ from __future__ import annotations
 import json
 import os
 import time
+from dataclasses import dataclass
+from functools import partial
+from importlib.util import find_spec
 from typing import Any
+from urllib.parse import urlparse
 
 from pydantic import BaseModel
 
@@ -36,6 +42,7 @@ class LLMResponse(BaseModel):
     tokens_out: int = 0
     cost: float = 0.0
     latency_ms: float = 0.0
+    truncated: bool = False  # stopped at max_tokens
     raw: Any = None
 
 
@@ -68,9 +75,109 @@ def parse_json_object(resp: LLMResponse) -> dict[str, Any]:
             if e.pos - start > 40:
                 break
         start = resp.content.find("{", start + 1)
+    if resp.truncated:
+        raise MalformedOutputError(
+            f"{resp.model} hit its output limit before finishing the reply. "
+            "Raise max_tokens for this model; hidden reasoning counts towards it.", response=resp,
+        )
     raise MalformedOutputError(
         f"Malformed JSON output ({error}): {resp.content[:200]!r}", response=resp,
     )
+
+
+# ── Providers ────────────────────────────────────────────────────────────
+
+# Reasoning models and local models can take minutes for one reply
+CALL_TIMEOUT = 600.0
+
+
+@dataclass(frozen=True)
+class Provider:
+    key_env: tuple[str, ...] = ()    # none: a key is optional (local servers)
+    base_url: str = ""
+    base_url_env: str = ""
+    forces_json: bool = False  # can be told to produce nothing but valid JSON
+    sdk: str = "openai"
+    extra: str = ""                  # pip extra that installs the SDK
+
+
+# LM Studio accepts only this form, not {"type": "json_object"}
+ANY_JSON_OBJECT = {"type": "json_schema", "json_schema": {"name": "reply", "schema": {"type": "object"}}}
+
+PROVIDERS = {
+    "openai": Provider(("OPENAI_API_KEY",), base_url_env="OPENAI_BASE_URL"),
+    "gemini": Provider(("GEMINI_API_KEY", "GOOGLE_API_KEY"), sdk="google.genai", extra="gemini"),
+    "anthropic": Provider(("ANTHROPIC_API_KEY",), sdk="anthropic", extra="anthropic"),
+    "groq": Provider(("GROQ_API_KEY",), "https://api.groq.com/openai/v1"),
+    "together": Provider(("TOGETHER_API_KEY",), "https://api.together.xyz/v1"),
+    "ollama": Provider((), "http://localhost:11434/v1", "OLLAMA_BASE_URL", forces_json=True),
+    "lmstudio": Provider((), "http://localhost:1234/v1", forces_json=True),
+    "vllm": Provider((), "http://localhost:8000/v1", forces_json=True),
+    "openai-compat": Provider((), "", "LLM_BASE_URL"),
+}
+
+
+def api_key_of(cfg: ModelConfig) -> str:
+    """The key for this provider only: another provider's key is never used."""
+    provider = PROVIDERS.get(cfg.provider)
+    keys = [cfg.api_key, *(os.environ.get(name, "") for name in provider.key_env)] if provider else []
+    return next((k for k in keys if k), "")
+
+
+def base_url_of(cfg: ModelConfig) -> str:
+    """The server to contact. Empty means the SDK's own default."""
+    provider = PROVIDERS.get(cfg.provider)
+    if provider is None:
+        return ""
+    return cfg.base_url or os.environ.get(provider.base_url_env, "") or provider.base_url
+
+
+def setup_problem(cfg: ModelConfig) -> str:
+    """Why this model cannot be called, or "" if it is ready."""
+    provider = PROVIDERS.get(cfg.provider)
+    if provider is None:
+        return f"unknown provider {cfg.provider!r}; use one of: {', '.join(PROVIDERS)}"
+    if cfg.provider == "openai-compat" and not base_url_of(cfg):
+        return "provider openai-compat needs a base_url, for example http://localhost:8000/v1"
+    if provider.key_env and not api_key_of(cfg):
+        return f"no API key for {cfg.provider}; set {' or '.join(provider.key_env)}"
+    try:
+        installed = find_spec(provider.sdk) is not None
+    except ModuleNotFoundError:
+        installed = False
+    if not installed:
+        return f'the {cfg.provider} SDK is not installed; run: pip install -e ".[{provider.extra}]"'
+    return ""
+
+
+def destination(cfg: ModelConfig) -> str:
+    """Host that receives the prompts, source code included."""
+    return urlparse(base_url_of(cfg)).netloc or {
+        "gemini": "generativelanguage.googleapis.com", "anthropic": "api.anthropic.com",
+    }.get(cfg.provider, "api.openai.com")
+
+
+def _openai_client(cfg: ModelConfig) -> Any:
+    """Client for any OpenAI-compatible server, or None if it is not set up.
+
+    Key and URL are always passed on: left out, the SDK falls back to
+    OPENAI_API_KEY and api.openai.com, whatever the provider is."""
+    if setup_problem(cfg):
+        return None
+    from openai import OpenAI
+    return OpenAI(
+        api_key=api_key_of(cfg) or "not-needed",
+        base_url=base_url_of(cfg) or "https://api.openai.com/v1",
+    )
+
+
+def _gemini_client(cfg: ModelConfig) -> Any:
+    if setup_problem(cfg):
+        return None
+    from google import genai
+    from google.genai import types
+    url = base_url_of(cfg)
+    return genai.Client(api_key=api_key_of(cfg), http_options=types.HttpOptions(base_url=url) if url else None)
 
 
 # ── Provider backends ────────────────────────────────────────────────────
@@ -82,39 +189,7 @@ class _OpenAICompatBackend:
     def __init__(self, cfg: ModelConfig) -> None:
         self.cfg = cfg
         self._client = None
-        try:
-            from openai import OpenAI
-            kwargs: dict[str, Any] = {}
-            api_key = cfg.api_key or self._default_api_key()
-            if api_key:
-                kwargs["api_key"] = api_key
-            base_url = cfg.base_url or self._default_base_url()
-            if base_url:
-                kwargs["base_url"] = base_url
-            self._client = OpenAI(**kwargs)
-        except Exception:
-            self._client = None
-
-    def _default_api_key(self) -> str:
-        if self.cfg.provider == "openai":
-            return os.environ.get("OPENAI_API_KEY", "")
-        if self.cfg.provider == "groq":
-            return os.environ.get("GROQ_API_KEY", "")
-        if self.cfg.provider == "together":
-            return os.environ.get("TOGETHER_API_KEY", "")
-        # ollama, vLLM, LM Studio — no key needed
-        return ""
-
-    def _default_base_url(self) -> str:
-        if self.cfg.provider == "ollama":
-            return os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
-        if self.cfg.provider == "groq":
-            return "https://api.groq.com/openai/v1"
-        if self.cfg.provider == "together":
-            return "https://api.together.xyz/v1"
-        if self.cfg.provider == "openai-compat":
-            return os.environ.get("LLM_BASE_URL", "")
-        return ""
+        self._client = _openai_client(cfg)
 
     @property
     def available(self) -> bool:
@@ -124,25 +199,35 @@ class _OpenAICompatBackend:
         self, messages: list[dict[str, str]], cfg: ModelConfig, timeout: float
     ) -> LLMResponse:
         t0 = time.time()
-        resp = self._client.chat.completions.create(
-            model=cfg.model,
-            messages=messages,
-            temperature=cfg.temperature,
-            max_tokens=cfg.max_tokens,
-            timeout=timeout,
-        )
+        # OpenAI's reasoning models reject max_tokens; other servers may not
+        # know its replacement
+        openai_host = destination(cfg).endswith("openai.com")
+        limit = "max_completion_tokens" if openai_host else "max_tokens"
+        options: dict[str, Any] = {limit: cfg.max_tokens}
+        if cfg.temperature is not None:
+            options["temperature"] = cfg.temperature
+        send = partial(self._client.chat.completions.create, model=cfg.model, messages=messages, timeout=timeout)
+        if PROVIDERS[cfg.provider].forces_json:
+            from openai import BadRequestError
+            # Small models often forget to escape quotes in code. Every agent asks for a JSON object
+            try:
+                resp = send(**options, response_format=ANY_JSON_OBJECT)
+            except BadRequestError:  # this server or model cannot do it
+                resp = send(**options)
+        else:
+            resp = send(**options)
         latency = (time.time() - t0) * 1000
         content = resp.choices[0].message.content or ""
         tokens_in = resp.usage.prompt_tokens if resp.usage else 0
         tokens_out = resp.usage.completion_tokens if resp.usage else 0
-        cost = LLMClient._estimate_cost(cfg.model, tokens_in, tokens_out)
         return LLMResponse(
             content=content,
             model=cfg.model,
             tokens_in=tokens_in,
             tokens_out=tokens_out,
-            cost=cost,
+            cost=LLMClient._estimate_cost(cfg, tokens_in, tokens_out),
             latency_ms=latency,
+            truncated=resp.choices[0].finish_reason == "length",
             raw=resp,
         )
 
@@ -153,13 +238,9 @@ class _AnthropicBackend:
     def __init__(self, cfg: ModelConfig) -> None:
         self.cfg = cfg
         self._client = None
-        try:
+        if not setup_problem(cfg):
             import anthropic
-            api_key = cfg.api_key or os.environ.get("ANTHROPIC_API_KEY", "")
-            if api_key:
-                self._client = anthropic.Anthropic(api_key=api_key)
-        except Exception:
-            self._client = None
+            self._client = anthropic.Anthropic(api_key=api_key_of(cfg), base_url=base_url_of(cfg) or None)
 
     @property
     def available(self) -> bool:
@@ -178,26 +259,27 @@ class _AnthropicBackend:
             else:
                 user_msgs.append(m)
 
+        options: dict[str, Any] = {}
+        if system_msg.strip():
+            options["system"] = system_msg.strip()
+        if cfg.temperature is not None:
+            # Current SDK versions no longer have this as an argument
+            options["extra_body"] = {"temperature": cfg.temperature}
         resp = self._client.messages.create(
-            model=cfg.model,
-            system=system_msg.strip() or None,
-            messages=user_msgs,
-            temperature=cfg.temperature,
-            max_tokens=cfg.max_tokens,
-            timeout=timeout,
+            model=cfg.model, messages=user_msgs, max_tokens=cfg.max_tokens, timeout=timeout, **options,
         )
         latency = (time.time() - t0) * 1000
-        content = resp.content[0].text if resp.content else ""
+        content = "".join(b.text for b in resp.content if b.type == "text")  # skips thinking
         tokens_in = resp.usage.input_tokens if resp.usage else 0
         tokens_out = resp.usage.output_tokens if resp.usage else 0
-        cost = LLMClient._estimate_cost(cfg.model, tokens_in, tokens_out)
         return LLMResponse(
             content=content,
             model=cfg.model,
             tokens_in=tokens_in,
             tokens_out=tokens_out,
-            cost=cost,
+            cost=LLMClient._estimate_cost(cfg, tokens_in, tokens_out),
             latency_ms=latency,
+            truncated=resp.stop_reason == "max_tokens",
             raw=resp,
         )
 
@@ -214,23 +296,10 @@ class _GeminiBackend:
         self.cfg = cfg
         self._client = None
         self._types = None
-        try:
-            from google import genai
+        self._client = _gemini_client(cfg)
+        if self._client is not None:
             from google.genai import types
             self._types = types
-            api_key = cfg.api_key or os.environ.get(
-                "GEMINI_API_KEY", os.environ.get("GOOGLE_API_KEY", "")
-            )
-            if api_key:
-                self._client = genai.Client(api_key=api_key)
-            elif cfg.base_url:
-                # Vertex AI or custom endpoint
-                self._client = genai.Client(api_key="dummy")
-            else:
-                # Try default credentials (Vertex AI)
-                self._client = genai.Client(api_key="dummy")
-        except Exception:
-            self._client = None
 
     @property
     def available(self) -> bool:
@@ -259,8 +328,9 @@ class _GeminiBackend:
                 )
 
         config = types.GenerateContentConfig(
-            temperature=cfg.temperature,
+            temperature=cfg.temperature,  # None is left out of the request
             max_output_tokens=cfg.max_tokens,
+            http_options=types.HttpOptions(timeout=int(timeout * 1000)),
         )
         if system_instruction.strip():
             config.system_instruction = system_instruction.strip()
@@ -277,32 +347,24 @@ class _GeminiBackend:
         tokens_out = 0
         if resp.usage_metadata:
             tokens_in = getattr(resp.usage_metadata, "prompt_token_count", 0) or 0
-            tokens_out = getattr(resp.usage_metadata, "candidates_token_count", 0) or 0
-
-        cost = LLMClient._estimate_cost(cfg.model, tokens_in, tokens_out)
+            # Thinking is billed as output but counted separately
+            tokens_out = (getattr(resp.usage_metadata, "candidates_token_count", 0) or 0) + (
+                getattr(resp.usage_metadata, "thoughts_token_count", 0) or 0)
+        reason = resp.candidates[0].finish_reason if resp.candidates else None
         return LLMResponse(
             content=content,
             model=cfg.model,
             tokens_in=tokens_in,
             tokens_out=tokens_out,
-            cost=cost,
+            cost=LLMClient._estimate_cost(cfg, tokens_in, tokens_out),
             latency_ms=latency,
+            truncated=reason == types.FinishReason.MAX_TOKENS,
             raw=resp,
         )
 
 
-# Provider registry
-_PROVIDERS = {
-    "openai": _OpenAICompatBackend,
-    "openai-compat": _OpenAICompatBackend,
-    "ollama": _OpenAICompatBackend,
-    "vllm": _OpenAICompatBackend,
-    "lmstudio": _OpenAICompatBackend,
-    "groq": _OpenAICompatBackend,
-    "together": _OpenAICompatBackend,
-    "anthropic": _AnthropicBackend,
-    "gemini": _GeminiBackend,
-}
+# SDK used per provider; the others speak the OpenAI API
+_BACKENDS = {"anthropic": _AnthropicBackend, "gemini": _GeminiBackend}
 
 
 class LLMClient:
@@ -311,36 +373,34 @@ class LLMClient:
     Provider is determined by the `provider` field in ModelConfig.
     Supported: openai, anthropic, gemini, ollama, vllm, lmstudio, groq,
     together, openai-compat (any OpenAI-compatible endpoint).
-    Falls back to mock mode if no provider SDK / API key is available.
+    Falls back to mock mode if a tier is not set up; `setup_problem` says why.
     """
 
     def __init__(self, cheap: ModelConfig, strong: ModelConfig) -> None:
         self.cheap = cheap
         self.strong = strong
-        self._backends: dict[str, Any] = {}
+        self._backends: dict[tuple[str, str, str], Any] = {}
         self._init_backends()
 
     def _init_backends(self) -> None:
         for tier_cfg in (self.cheap, self.strong):
-            provider = tier_cfg.provider or "openai"
-            if provider not in self._backends:
-                backend_cls = _PROVIDERS.get(provider, _OpenAICompatBackend)
-                try:
-                    backend = backend_cls(tier_cfg)
-                    self._backends[provider] = backend
-                except Exception:
-                    self._backends[provider] = None
+            backend_cls = _BACKENDS.get(tier_cfg.provider, _OpenAICompatBackend)
+            self._backends[self._key(tier_cfg)] = backend_cls(tier_cfg)
+
+    @staticmethod
+    def _key(cfg: ModelConfig) -> tuple[str, str, str]:
+        # Two tiers may use the same provider type on different servers
+        return cfg.provider, cfg.base_url, cfg.api_key
 
     def _get_backend(self, cfg: ModelConfig) -> Any:
-        provider = cfg.provider or "openai"
-        return self._backends.get(provider)
+        return self._backends.get(self._key(cfg))
 
     def complete(
         self,
         messages: list[dict[str, str]],
         model_tier: str = "cheap",
         max_retries: int = 3,
-        timeout: float = 60.0,
+        timeout: float = CALL_TIMEOUT,
     ) -> LLMResponse:
         cfg = self.cheap if model_tier == "cheap" else self.strong
         last_err: Exception | None = None
@@ -386,7 +446,7 @@ class LLMClient:
             return backend.call(messages, cfg, timeout)
         except Exception as e:
             err_str = str(e).lower()
-            if "rate" in err_str or "timeout" in err_str or "overloaded" in err_str:
+            if "rate" in err_str or "timeout" in err_str or "timed out" in err_str or "overloaded" in err_str:
                 raise LLMError(str(e), retryable=True)
             raise LLMError(str(e), retryable=False)
 
@@ -402,29 +462,28 @@ class LLMClient:
         )
 
     @staticmethod
-    def _estimate_cost(model: str, tokens_in: int, tokens_out: int) -> float:
+    def _estimate_cost(cfg: ModelConfig, tokens_in: int, tokens_out: int) -> float:
+        """US dollars, from list prices per million tokens on 2026-12-27."""
+        provider = PROVIDERS.get(cfg.provider)
+        if provider and not provider.key_env:
+            return 0.0  # runs on your own hardware
         rates = {
-            # OpenAI
-            "gpt-4o": (0.0025, 0.01),
-            "gpt-4o-mini": (0.00015, 0.0006),
-            # Anthropic
-            "claude-3-5-sonnet-20241022": (0.003, 0.015),
-            "claude-3-5-haiku-20241022": (0.0008, 0.004),
-            # Google Gemini
-            "gemini-2.5-pro": (0.00125, 0.01),
-            "gemini-2.5-flash": (0.00015, 0.0006),
-            "gemini-2.0-flash": (0.0001, 0.0004),
-            "gemini-2.0-flash-lite": (0.000075, 0.0003),
-            "gemini-1.5-pro": (0.00125, 0.005),
-            "gemini-1.5-flash": (0.000075, 0.0003),
-            # Local — free
-            "llama3.1:8b": (0.0, 0.0),
-            "llama3.1:70b": (0.0, 0.0),
-            "qwen2.5-coder:7b": (0.0, 0.0),
-            "deepseek-coder-v2:16b": (0.0, 0.0),
+            "gpt-6-luna": (0.10, 0.50),
+            "gpt-6.2-sol": (2.00, 10.00),
+            "gpt-4o": (2.50, 10.00),
+            "gpt-4o-mini": (0.15, 0.60),
+            "gemini-3.5-flash-lite": (0.30, 2.50),
+            "gemini-3.8-flash": (1.50, 7.50),  # from 2027-01-01, half that before
+            "gemini-4-neon": (3.00, 15.00),
+            "gemini-4-carbon": (4.00, 20.00),
+            "openai/gpt-oss-20b": (0.17, 0.36),  # Groq
+            "openai/gpt-oss-120b": (0.33, 0.71),
+            "zai-org/GLM-5.3-Flash": (0.15, 0.50),  # Together
+            "deepseek-ai/DeepSeek-V4.1-Flash": (0.30, 1.20),
         }
-        in_rate, out_rate = rates.get(model, (0.001, 0.002))
-        return (tokens_in / 1000 * in_rate) + (tokens_out / 1000 * out_rate)
+        # Unlisted models get a rough middle price
+        in_rate, out_rate = rates.get(cfg.model, (1.00, 4.00))
+        return (tokens_in * in_rate + tokens_out * out_rate) / 1_000_000
 
 
 class EmbeddingClient:
@@ -432,40 +491,16 @@ class EmbeddingClient:
 
     Supports OpenAI, Google Gemini, and any OpenAI-compatible embedding
     endpoint (Ollama, vLLM, etc.). Falls back to deterministic mock
-    embeddings offline.
+    embeddings if not set up. If a call fails, the text gets no embedding
+    ([]) and keyword search covers it; `last_error` keeps the reason.
     """
 
     def __init__(self, cfg: ModelConfig) -> None:
         self.cfg = cfg
-        self._client = None
-        self._gemini_client = None
-        provider = cfg.provider or "openai"
-
-        if provider == "gemini":
-            try:
-                from google import genai
-                api_key = cfg.api_key or os.environ.get(
-                    "GEMINI_API_KEY", os.environ.get("GOOGLE_API_KEY", "")
-                )
-                if api_key:
-                    self._gemini_client = genai.Client(api_key=api_key)
-            except Exception:
-                self._gemini_client = None
-        else:
-            try:
-                from openai import OpenAI
-                kwargs: dict[str, Any] = {}
-                api_key = cfg.api_key or os.environ.get("OPENAI_API_KEY", "")
-                if api_key:
-                    kwargs["api_key"] = api_key
-                base_url = cfg.base_url
-                if not base_url and provider == "ollama":
-                    base_url = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
-                if base_url:
-                    kwargs["base_url"] = base_url
-                self._client = OpenAI(**kwargs)
-            except Exception:
-                self._client = None
+        self.last_error = ""
+        self._gemini_client = _gemini_client(cfg) if cfg.provider == "gemini" else None
+        # Anthropic has no embeddings API
+        self._client = None if cfg.provider in ("gemini", "anthropic") else _openai_client(cfg)
 
     def embed(self, text: str) -> list[float]:
         # Gemini embeddings path
@@ -480,8 +515,9 @@ class EmbeddingClient:
                 model=self.cfg.model,
             )
             return resp.data[0].embedding
-        except Exception:
-            return self._mock_embed(text, self.cfg.model)
+        except Exception as e:
+            self.last_error = str(e)[:300]
+            return []
 
     def _embed_gemini(self, text: str) -> list[float]:
         """Generate embeddings using the Google Gemini embed_content API."""
@@ -491,8 +527,9 @@ class EmbeddingClient:
                 contents=text,
             )
             return resp.embeddings[0].values
-        except Exception:
-            return self._mock_embed(text, self.cfg.model)
+        except Exception as e:
+            self.last_error = str(e)[:300]
+            return []
 
     @staticmethod
     def _mock_embed(text: str, model: str, dim: int = 1536) -> list[float]:

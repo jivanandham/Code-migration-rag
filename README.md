@@ -3,14 +3,15 @@
 Converts code from one programming language to another, old ones included. One
 AI agent writes each change, a second reviews it, and the result is compiled and
 tested in Docker before your target code is touched. It works through the code in
-dependency order and learns from migrations you have already done by hand.
+dependency order and learns from migrations you have already done by hand. You can
+follow every step live in the browser.
 
 > **Status: early.** The pipeline is tested end to end with a fake model and real
-> compilers. It has not yet been run with a real model, so translation quality is
-> unknown. Start with a small program, and read [Known limitations](#known-limitations).
+> compilers. The only try with a real model, a small local one, migrated 1 of 5
+> functions; larger models are untested. Start with a small program, and read [Known limitations](#known-limitations).
 
-**Stats**: ~6,100 lines of source, ~3,300 lines of tests (286 passing),
-~1,100 lines of experiments. Python 3.11+. MIT licensed.
+**Stats**: ~7,100 lines of Python and ~1,400 lines of TypeScript and CSS,
+~3,700 lines of tests (316 passing), ~1,400 lines of experiments. Python 3.11+. MIT licensed.
 
 ## Architecture
 
@@ -21,15 +22,15 @@ dependency order and learns from migrations you have already done by hand.
 └──────────────────────────┬──────────────────────────────────────────┘
                            ▼
 ┌─────────────────────────────────────────────────────────────────────┐
-│  MIGRATE MODE — autonomous loop                                      │
-│                                                                      │
+│  MIGRATE MODE — autonomous loop                                     │
+│                                                                     │
 │  Planner: topological sort (leaves first, bottom-up strangler-fig)  │
-│     ▼                                                                │
-│  Per-unit loop:                                                      │
-│    1. Cache lookup (exact-match → replay, skip model call)          │
-│    2. Similarity tier (near-dup → inject as few-shot context)       │
-│    3. Early escalation (cold + high-risk → human, skip model)       │
-│    4. Retrieve (hybrid dense + BM25 + graph expansion + rerank)     │
+│     ▼                                                               │
+│  Per-unit loop:                                                     │
+│    1. Cache lookup (exact-match → replay, skip translation)         │
+│    2. Retrieve (hybrid dense + BM25 + graph expansion)              │
+│    3. Similarity tier (near-dup → inject as few-shot context)       │
+│    4. Early escalation (too large, or cold + high-risk → human)     │
 │    5. Translate (cheap/strong model, failure-feedback retries)      │
 │    6. Code review (second agent; rejected → back to step 5)         │
 │    7. Verify in a copy (compile + typecheck + tests — fail-closed)  │
@@ -59,22 +60,23 @@ dependency order and learns from migrations you have already done by hand.
 
 - **Code property graph**: Source codebase modeled as entities (files, classes,
   functions, imports) and relations (calls, imports, depends_on, equivalent_to).
-  Held in memory; thread-safe via `RLock` on all mutations. Mirroring to Neo4j
-  exists in the Python API but is not available from the CLI.
+  Held in memory; thread-safe via `RLock` on all mutations. `mig migrate` and
+  `mig ui` also copy it live to Neo4j when that runs; see
+  [Graph database](#graph-database).
 
 - **Hybrid retrieval**: Dense embeddings + BM25 fused via **weighted** reciprocal
   rank fusion (RRF), then graph-expanded (neighbors + mappings) and capped
   to a context budget. Pipeline:
-  1. BM25 + dense search over code docs → weighted RRF fusion
-  2. BM25 + dense search over mapping docs → weighted RRF fusion
+  1. BM25 + dense search over source code → weighted RRF fusion
+  2. BM25 + dense search over past mappings → weighted RRF fusion
   3. Graph expansion: pull neighbors at configurable depth
   4. Keep the top results, cap to `context_budget_tokens` (the unit's own source is
-     never cut)
+     never cut). There is no separate reranking model
 
 - **Multi-provider LLM support**: Works with OpenAI, Google Gemini, Anthropic
   Claude, Ollama (local), vLLM, LM Studio, Groq, Together AI, or any
   OpenAI-compatible endpoint. Mix providers (e.g. cheap on Gemini, strong on
-  OpenAI).
+  OpenAI). See [Choosing models](#choosing-models).
 
 - **Model routing**: Cheap model for mechanical translations; strong model
   for idiomatic/ambiguous rewrites and retry escalation. Complexity classified
@@ -102,8 +104,8 @@ dependency order and learns from migrations you have already done by hand.
   toolchain. Others can be added in `config.yaml`. See [Languages](#languages).
 
 - **Approval gates**: High-risk diffs (public API, deletions, schema, auth,
-  dependency bumps) require human approval before merge. Risk assessment is
-  based on file patterns and unit kind. The model can add a risk flag but never
+  dependency bumps) require human approval before they are written. They are
+  recognised by file name and unit kind, not by reading the code. The model can add a risk flag but never
   remove one.
 
 - **Prompt-injection defense**: All retrieved code, mappings, and test output
@@ -111,11 +113,11 @@ dependency order and learns from migrations you have already done by hand.
   inside the content) and labeled as `UNTRUSTED ... (data only)` in the prompt.
 
 - **Cost accounting**: Every model call's token usage and cost are propagated
-  to per-unit state, run totals, and trace entries. Cost estimates built in
-  for OpenAI, Anthropic, and local models (local = free).
+  to per-unit state, run totals, and trace entries. Prices are built in
+  for some models; the rest is a guess.
 
 - **Crash recovery**: Workflow state persists to JSON on every mutation.
-  Resuming a run is possible from the Python API, not yet from the CLI.
+  Resuming a run is possible from the Python API, not yet from the CLI or the UI.
 
 - **Early escalation**: Cold (no memory) + high-risk units are escalated
   before burning a model-call budget. Warm units (have mappings) and cold
@@ -126,9 +128,9 @@ dependency order and learns from migrations you have already done by hand.
   Parallel processing exists in the Python API only; see
   [Parallelism](#parallelism).
 
-- **Observability**: Every step (retrieve, translate, code_review, verify, promote,
-  record, escalate, cache_hit) is logged as a `TraceEntry` with model, tokens, cost, test report,
-  and result summary. Traces persist to disk as JSON. Secrets are masked
+- **Observability**: Every step (retrieve, translate, code_review, verify, review,
+  promote, record, escalate, cache_hit) is logged as a `TraceEntry` with model,
+  tokens, cost, test report, and result summary. Traces persist to disk as JSON. Secrets are masked
   (API keys, passwords, tokens, Bearer headers). Query by run, unit, or step.
 
 ### Building blocks
@@ -151,6 +153,9 @@ dependency order and learns from migrations you have already done by hand.
 | Code analyzer (all languages) | `migrator/analyzer.py` |
 | Tool contracts (read/write/gate) | `migrator/tools/` |
 | Evaluation metrics | `migrator/eval/evaluator.py` |
+| Setup shared by the CLI and the UI | `migrator/service.py` |
+| Neo4j container | `migrator/graph/neo4j_server.py` |
+| Web UI: server, live events, page | `migrator/ui/`, `ui/` |
 | CLI entry point | `migrator/cli.py` |
 
 ### Invariants
@@ -162,7 +167,7 @@ dependency order and learns from migrations you have already done by hand.
    reused verbatim, after review and tests; near-duplicates are injected as few-shot
    context but always go through fresh translate + verify (never replayed).
 5. **Separate stores** — workflow state, graph DB, and retrieval index stay independent.
-6. **Deterministic risk assessment** — does not trust the model.
+6. **Deterministic risk assessment** — the model can raise the risk, never lower it.
 
 ### Agents
 
@@ -178,10 +183,21 @@ dependency order and learns from migrations you have already done by hand.
 ## Quick start
 
 ```bash
-pip install -e ".[dev]"
+# macOS has its own, unrelated `mig` command, so always activate the environment
+python3.12 -m venv .venv && source .venv/bin/activate
 
-# Run the test suite (286 tests, no API key needed — uses mock LLMs)
+pip install -e ".[dev]"          # everything, including the UI, Gemini and Claude support
+# or: pip install -e .            # OpenAI and OpenAI-compatible servers only
+# or: pip install -e ".[ui,gemini]"  # pick from ui, gemini, anthropic
+
+# Run the test suite (316 tests, no API key needed — uses mock LLMs)
 python -m pytest tests/ -v
+
+# Start the graph database (optional, needs Docker), then open the UI
+mig db start
+mig ui
+
+# Or use the command line:
 
 # 1. Observe mode — record your migrations to build the graph + memory
 mig observe --source ./old-codebase --target ./new-codebase --lang python --target-lang typescript
@@ -201,19 +217,70 @@ mig traces --run-id <run_id>    # show all steps for a run
 mig traces --run-id <run_id> --step translate   # filter by step
 ```
 
-Before running `migrate`:
+Before a migration:
 
-- Set an API key (see [API key setup](#api-key-setup)). Your source code is sent
-  to that provider.
+- Set an API key (see [API key setup](#api-key-setup)) or start a local model
+  server (see [Choosing models](#choosing-models)). Your source code is sent to the
+  providers of all three tiers: `cheap`, `strong` and `embedding`.
 - Docker must be running. The first use of a target language builds its image,
   which takes a minute or more and needs the network.
 - The target must have tests, in the form listed under [Languages](#languages),
   or a `run_tests.sh`. Set `sandbox.require_tests: false` to accept changes that
   only compile. Project files such as `go.mod`, `Cargo.toml` or a `.csproj` must
   already exist, with third-party packages available offline.
-- High-risk changes are shown as a diff and need your approval in the terminal.
-  Without a terminal they are not written; the proposals are kept in
+- High-risk changes are shown as a diff and need your approval, in the UI or in the
+  terminal. With neither they are not written; the proposals are kept in
   `traces/state/`.
+
+## Web UI
+
+`mig ui` opens a page in your browser. Choose the two folders and languages; the
+page checks the source, the tests, Docker and the models before you can start.
+While the migration runs it shows:
+
+- every unit as a card in the dependency graph, lowest layer first, with its state;
+- the step in progress: find context, translate, review, test, approval, write, learn;
+- for each unit: old and new code, what the model was given, the reviewer's verdict,
+  the compiler and test output, each attempt, tokens and cost;
+- high-risk changes, which wait for you to approve or reject them.
+
+**Stop** ends the run after the current step and keeps what is already written. Past
+runs, including those from the command line, are listed on the first page if they
+used the same `trace_dir`.
+
+The UI is for one person on one machine: it listens on 127.0.0.1 only, the link
+contains a one-time key, and one migration runs at a time. Closing `mig ui` ends the
+migration.
+
+To change the page itself (needs Node 20.19 or later): `cd ui && npm install && npm run build`.
+The result goes to `src/migrator/ui/static`, so users do not need Node.
+
+## Graph database
+
+```bash
+mig db start    # Neo4j in Docker, reachable from this machine only
+mig db status
+mig db stop     # keeps the data
+```
+
+The first start downloads Neo4j (about 1 GB) and creates a password in
+`~/.graph-rag-migrator/neo4j_password`. To use your own server instead, set
+`neo4j.uri`, `username` and `password` in `config.yaml`. Without a database the
+graph stays in memory and everything else works the same.
+
+Open <http://localhost:7474> and try:
+
+```cypher
+// The units of all projects, what they need and where they were written
+MATCH (s:Symbol) OPTIONAL MATCH (s)-[r]->(x) RETURN s, r, x
+
+// Units that still need work
+MATCH (s:Symbol) WHERE s.status <> 'migrated' RETURN s.project, s.name, s.status
+```
+
+Each source and target pair is its own project. A new run of the same pair replaces
+its graph; learned translations are kept in Neo4j, but later runs do not read
+them back yet.
 
 ## Languages
 
@@ -224,7 +291,7 @@ aliases work (`c++`, `f77`, `vb`, `golang`).
 mig migrate --source ./mainframe --target ./java-app --lang cobol --target-lang java
 ```
 
-**From**: every listed language. Python, TypeScript, JavaScript, C, C++, Java,
+**From**: every listed language. Python, TypeScript, JavaScript, C, C++, C#, Java,
 Kotlin, Scala, Swift, Go, Rust, Ruby, PHP, Lua, Fortran and Objective-C are split
 into functions and classes. Other languages, and files that do not parse, are
 migrated one whole file at a time. A file larger than
@@ -276,8 +343,9 @@ See `config.yaml` for all options. The main ones:
   `timeout_seconds` (120), `network` (false), `env_vars`
 - **Risk policy**: `require_approval` (true)
 - **Observability**: `trace_dir` (traces/), `mask_secrets` (true)
+- **Graph database**: `neo4j.enabled` (true), `uri`, `username`, `password`
 
-These settings are accepted but have no effect yet: `neo4j`, `parallel_units`,
+These settings are accepted but have no effect yet: `parallel_units`,
 `high_risk_patterns`, `auto_merge_low_risk`, `eval` and `log_level`.
 
 ### Parallelism
@@ -286,6 +354,20 @@ These settings are accepted but have no effect yet: `neo4j`, `parallel_units`,
 units at the same time. Do not use it for real migrations yet: the workers share
 one staging copy, and units that depend on each other in a cycle are escalated.
 It also reduces learning within a run (see [Experiments](#experiments)).
+
+### Choosing models
+
+The defaults are OpenAI's `gpt-6-luna` (cheap) and `gpt-6.2-sol` (strong).
+`config.yaml` has ready blocks for Gemini, Ollama, LM Studio, vLLM, Groq, Together
+and other OpenAI-compatible servers. The names were checked against the providers'
+pages on 2026-12-27; of these, only a local Gemma 4 12B has been tried here.
+
+Leave `temperature` out unless your model supports it; many newer ones reject it.
+
+Lists of current models: [OpenAI](https://developers.openai.com/api/docs/deprecations),
+[Gemini](https://ai.google.dev/gemini-api/docs/deprecations),
+[Claude](https://platform.claude.com/docs/en/about-claude/model-deprecations),
+[Groq](https://console.groq.com/docs/deprecations).
 
 ### API key setup
 
@@ -309,14 +391,14 @@ export GROQ_API_KEY=gsk_...
 # Together AI
 export TOGETHER_API_KEY=...
 
-# Ollama / vLLM / LM Studio — a running server, plus `api_key: local` in config.yaml
-# Ollama:  brew install ollama && ollama pull qwen2.5-coder:7b
+# Ollama / vLLM / LM Studio need no key — see "Using local / open models" below
+# Ollama:  brew install ollama && ollama pull gpt-oss:20b
 # vLLM:    python -m vllm.entrypoints.openai.api_server --model my-model
 ```
 
 Or add `api_key: sk-...` under each model tier in `config.yaml`. Without a
-usable key the client silently switches to a mock model, and every unit ends up
-"not migrated" because the proposals change no files.
+usable `cheap` or `strong` model the migration does not start and says what is
+missing. Without a working embedding model, search uses keywords only and says so.
 
 ### Using Google Gemini
 
@@ -325,36 +407,31 @@ usable key the client silently switches to a mock model, and every unit ends up
 models:
   cheap:
     provider: gemini
-    model: gemini-2.0-flash
+    model: gemini-3.5-flash-lite
   strong:
     provider: gemini
-    model: gemini-2.5-pro
+    model: gemini-3.8-flash
   embedding:
     provider: gemini
-    model: text-embedding-004
+    model: gemini-embedding-2
 ```
 
 ### Using local / open models
 
 ```yaml
-# config.yaml — Ollama example (free, runs locally)
-# api_key can be any text, but without it the mock model is used
+# config.yaml — Ollama example (free, runs locally, no key)
+# Start it with a longer context: OLLAMA_CONTEXT_LENGTH=32000 ollama serve
 models:
-  cheap:
-    provider: ollama
-    model: qwen2.5-coder:7b
-    api_key: local
-  strong:
-    provider: ollama
-    model: llama3.1:70b
-    api_key: local
-  embedding:
-    provider: ollama
-    model: nomic-embed-text
-    api_key: local
+  cheap:     { provider: ollama, model: "gpt-oss:20b", max_tokens: 12000 }
+  strong:    { provider: ollama, model: "qwen3-coder:30b", max_tokens: 12000 }
+  embedding: { provider: ollama, model: "qwen3-embedding:0.6b" }
 ```
 
-See `config.yaml` for more provider examples (Gemini, Anthropic, Groq, Together, vLLM).
+> **Where your code goes**: to the provider of each tier. The page and `mig migrate`
+> name the servers before a run. `ollama`, `lmstudio` and `vllm` use their usual port
+> on this machine unless you set `base_url`; `openai-compat` needs one.
+
+See `config.yaml` for the format of other providers. Check the model names first.
 
 ## Project structure
 
@@ -367,12 +444,14 @@ src/migrator/
   gates.py              # Deterministic risk assessment + approval gates
   analyzer.py           # Splits source files into units and finds relations
   observability.py      # Trace logging with secret masking + disk inspection
-  cli.py                # CLI: observe, migrate, languages, eval, graph, traces
+  service.py            # Sets up a migration, for the CLI and the UI
+  cli.py                # CLI: ui, db, observe, migrate, languages, eval, graph, traces
   graph/
     code_graph.py       # Code property graph + translation memory (in-memory / Neo4j)
+    neo4j_server.py     # Runs Neo4j in Docker
     store.py            # Saves and loads graph_state.json
   retrieval/
-    hybrid.py           # Weighted RRF, BM25, dense, graph expansion, rerank
+    hybrid.py           # Weighted RRF, BM25, dense, graph expansion
     harness.py          # Retrieval eval harness (recall@k, MRR)
   llm/
     client.py           # Multi-provider LLM client (OpenAI, Anthropic, Ollama, Groq, ...) + embeddings
@@ -395,19 +474,30 @@ src/migrator/
     evaluator.py        # Autonomous rate, test pass rate, mapping hit rate, cost
   tools/
     contracts.py        # READ (low risk), EXECUTE (sandboxed), WRITE (high risk)
+  ui/
+    runs.py             # Runs one migration and records its events
+    server.py           # Local web server with a live event stream
+    static/             # The built page
+
+ui/                     # Source of the page (React, TypeScript, Vite)
 
 tests/
   test_contracts.py     test_graph.py       test_retrieval.py    test_gates.py
   test_analyzer.py      test_state.py       test_observability.py test_orchestration.py
   test_observe.py       test_tools.py       test_eval.py         test_improvements.py
   test_cli_migrate.py   test_code_reviewer.py test_retries.py
-  test_languages.py     test_sandbox_docker.py
+  test_languages.py     test_sandbox_docker.py test_coder.py
+  test_providers.py     test_ui.py
+  toolchain_samples.py  # Sample programs for the Docker toolchain tests
   cases.yaml            # Eval test cases
 
 experiments/
   cold_start_curve.py           # P0: cold-start curve measurement
   cold_start_parallel.py        # V1: parallelism impact on learning
   cold_start_v1_verify.py       # V1: correctness + batch-size sweep
+  m0_trim_measurement.py        # M0: how often context is cut to fit the budget
+  cold_start_curve.csv          # Raw data of the cold-start curve
+  RESULTS_m0_trim.md            # M0 results (before source code was protected from cuts)
   RESULTS_cold_start.md         # P0/P1 results
   RESULTS_v1_parallel.md        # V1 parallel vs serial comparison
   RESULTS_v1_verify.md          # V1 correctness + sweep results
@@ -422,7 +512,7 @@ always passes, so it says nothing about running real compilers in parallel.
 |---|---|---|
 | V1 | Parallelism preserves correctness (identical outputs) | ✅ Verified — mapping sets + per-unit outputs match serial; only redundant model calls differ |
 | V2 | Supersession converges (no cold-start deadlock) | ✅ Verified — new mapping accumulates confidence independently, supersedes when higher; loser is superseded not deleted |
-| V3 | Deterministic gate ignores model output | ✅ Verified — injection payload in metadata cannot bypass gate; assessor uses file/kind patterns only |
+| V3 | Deterministic gate ignores model output | ✅ Verified — injection payload in metadata cannot bypass gate; file and kind patterns always apply, the model can only add a flag |
 | V4 | Neo4j catch-all narrowed | ✅ Fixed — `NameError`/`AttributeError`/`TypeError` propagate; connection errors still degrade gracefully |
 | V5 | Escalation precision (not just recall) | ✅ Verified — cold+low-risk proceeds, warm+high-risk not escalated |
 | V6 | Near-dup path never replays stored diff | ✅ Verified — model is called, output is fresh, verify runs; stored diff is never replayed |
@@ -431,8 +521,9 @@ always passes, so it says nothing about running real compilers in parallel.
 
 | Experiment | Description | Results |
 |---|---|---|
+| `m0_trim_measurement.py` | M0: How often retrieved context is cut to fit the token budget | See `RESULTS_m0_trim.md` |
 | `cold_start_curve.py` | P0: Cold-start curve — how many units before mapping hits exceed 50% | See `RESULTS_cold_start.md` |
-| `cold_start_parallel.py` | P5: Parallelism impact on mid-run learning metrics | See `RESULTS_v1_parallel.md` |
+| `cold_start_parallel.py` | V1: Parallelism impact on mid-run learning metrics | See `RESULTS_v1_parallel.md` |
 | `cold_start_v1_verify.py` | V1: Correctness (serial vs parallel) + batch-size sweep (1/4/8/16/50) | See `RESULTS_v1_verify.md` |
 
 Key findings, all with a mock model and an always-pass verifier:
@@ -449,15 +540,24 @@ Rerunning `cold_start_curve.py` now gives 0.64 overall instead of 0.32.
 
 ## Known limitations
 
-- **No run with a real model yet**, so quality, cost and speed are unknown.
+- **Barely tried with real models**: one Python to JavaScript example with a local
+  Gemma 4 12B migrated 1 of 5 functions in 23 minutes on an M1 Mac with 16 GB. The
+  other four went to a human, and their last versions were faulty. Larger models are untested.
+- **A failed unit does not stop the units that depend on it.** They are still tried,
+  and usually fail too.
+- **Retries can go backwards**: the coder only sees the latest review, so it can
+  bring back an earlier mistake.
+- **The reviewer is not told which target file a dependency is in**, so it can reject
+  a correct import.
 - **The whole test suite runs after every unit.** Tests that need code which is
   not migrated yet make earlier units fail.
 - **Large files** go to a human instead of being split further, for languages
   that are migrated one file at a time.
 - **Third-party packages** must already be in the target: the sandbox is offline.
-- **Claude**: the model names in the `config.yaml` examples are retired, and the
-  client always sends `temperature`, which models from Claude 4.7 on reject.
-- **Two servers of the same provider type**: both tiers use the first `base_url`.
+- **Model names go out of date**, the defaults included; see
+  [Choosing models](#choosing-models).
+- **A stopped or interrupted run cannot be continued** from the CLI or the UI; a new
+  run starts from the beginning.
 - **Unlisted models** get a rough default price, so their cost is only a guess.
 - **`graph_state.json` from earlier versions** is refused; run `mig observe` again.
 
@@ -465,14 +565,15 @@ Rerunning `cold_start_curve.py` now gives 0.64 overall instead of 0.32.
 
 - **Python 3.11+** with Pydantic v2 for typed contracts
 - **OpenAI SDK** (also used for Ollama/vLLM/Groq/Together via OpenAI-compatible API)
-- **Google GenAI SDK** (optional, for Gemini models — `pip install google-genai`)
-- **Anthropic SDK** (optional, for Claude models)
+- **Google GenAI SDK** (optional, for Gemini models — `pip install -e ".[gemini]"`)
+- **Anthropic SDK** (optional, for Claude models — `pip install -e ".[anthropic]"`)
 - **NumPy** for dense vector similarity
 - **Rich** for CLI output, **Click** for CLI framework
 - **PyYAML** for configuration
 - **tree-sitter** for splitting source files
-- **Docker** for the sandbox
-- **pytest** for testing (286 passing, no API key needed)
+- **Docker** for the sandbox and Neo4j
+- **FastAPI**, **React**, **React Flow** and **Vite** for the UI (optional — `pip install -e ".[ui]"`)
+- **pytest** for testing (316 passing, no API key needed), **Vitest** for the page
 
 ## License
 

@@ -8,7 +8,9 @@ from __future__ import annotations
 import threading
 import uuid
 from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
+from typing import Callable
 
 from .contracts import (
     MigrationState,
@@ -29,6 +31,7 @@ class StateStore:
 
     def __init__(self, persist_dir: str | None = None) -> None:
         self._states: dict[str, MigrationState] = {}
+        self.listener: Callable[[UnitState], None] | None = None  # told about every unit change
         self._persist_dir = Path(persist_dir) if persist_dir else None
         self._lock = threading.RLock()
         if self._persist_dir:
@@ -67,6 +70,7 @@ class StateStore:
         source_language: str,
         target_language: str,
         units: list[SymbolRef],
+        **details,
     ) -> MigrationState:
         with self._lock:
             run_id = uuid.uuid4().hex[:12]
@@ -75,6 +79,7 @@ class StateStore:
                 source_language=source_language,
                 target_language=target_language,
                 units=[UnitState(unit=u) for u in units],
+                **details,
             )
             self._states[run_id] = state
             self._persist(run_id)
@@ -105,7 +110,17 @@ class StateStore:
                 elif hasattr(unit, k):
                     setattr(unit, k, v)
             self._persist(run_id)
+            self._notify(unit)
             return unit
+
+    def _notify(self, unit: UnitState | None) -> None:
+        if unit and self.listener:
+            self.listener(unit)
+
+    def finish(self, run_id: str) -> None:
+        with self._lock:
+            self._states[run_id].completed_at = datetime.now()
+            self._persist(run_id)
 
     def add_unit_cost(self, run_id: str, unit_id: str, cost: float, model: str = "") -> None:
         """Accumulate per-unit cost and record which models were used."""
@@ -119,6 +134,7 @@ class StateStore:
             if state:
                 state.total_cost += cost
             self._persist(run_id)
+            self._notify(unit)
 
     def mark_migrated(self, run_id: str, unit_id: str) -> None:
         with self._lock:
@@ -128,6 +144,7 @@ class StateStore:
                 unit.status = UnitStatus.MIGRATED
                 state.migrated_units.add(unit_id)
             self._persist(run_id)
+            self._notify(unit)
 
     def mark_escalated(self, run_id: str, unit_id: str) -> None:
         with self._lock:
@@ -135,6 +152,7 @@ class StateStore:
             if unit:
                 unit.status = UnitStatus.ESCALATED
             self._persist(run_id)
+            self._notify(unit)
 
     def add_cost(self, run_id: str, cost: float) -> None:
         with self._lock:

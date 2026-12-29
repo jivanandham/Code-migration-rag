@@ -12,15 +12,16 @@ import yaml
 class Neo4jConfig:
     uri: str = "bolt://localhost:7687"
     username: str = "neo4j"
-    password: str = "password"
+    password: str = ""     # empty: the one `mig db start` generated
+    enabled: bool = False
 
 
 @dataclass
 class ModelConfig:
     provider: str = "openai"
-    model: str = "gpt-4o-mini"
-    temperature: float = 0.0
-    max_tokens: int = 4096
+    model: str = "gpt-6-luna"
+    temperature: float | None = None  # left out unless set: many current models reject it
+    max_tokens: int = 32000           # includes hidden reasoning
     api_key: str = ""
     base_url: str = ""
     dimensions: int = 0
@@ -29,7 +30,7 @@ class ModelConfig:
 @dataclass
 class ModelsConfig:
     cheap: ModelConfig = field(default_factory=ModelConfig)
-    strong: ModelConfig = field(default_factory=lambda: ModelConfig(model="gpt-4o", max_tokens=8192))
+    strong: ModelConfig = field(default_factory=lambda: ModelConfig(model="gpt-6.2-sol"))
     embedding: ModelConfig = field(default_factory=lambda: ModelConfig(model="text-embedding-3-small"))
 
 
@@ -126,11 +127,14 @@ class Config:
         if "neo4j" in raw:
             cfg.neo4j = Neo4jConfig(**raw["neo4j"])
         if "models" in raw:
-            m = raw["models"]
-            if "cheap" in m:
-                cfg.models.cheap = ModelConfig(**m["cheap"])
-            if "strong" in m:
-                cfg.models.strong = ModelConfig(**m["strong"])
+            m = raw["models"] or {}
+            # A tier that is left out must not send code to a provider the user
+            # did not choose, so it never falls back to OpenAI on its own
+            if "cheap" in m or "strong" in m:
+                cfg.models.cheap = ModelConfig(**(m.get("cheap") or m["strong"]))
+                cfg.models.strong = ModelConfig(**(m.get("strong") or m["cheap"]))
+                if not any(t.provider == "openai" and not t.base_url for t in (cfg.models.cheap, cfg.models.strong)):
+                    cfg.models.embedding = ModelConfig(provider="none", model="")
             if "embedding" in m:
                 cfg.models.embedding = ModelConfig(**m["embedding"])
         if "retrieval" in raw:

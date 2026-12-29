@@ -43,6 +43,10 @@ class SandboxVerifier:
     def prepare(self) -> None:
         """Check up front that this target can be verified at all, and build
         the container image. Raises SandboxError with what to do about it."""
+        self.check_target()
+        self._prepare_runner(self.language)
+
+    def check_target(self) -> None:
         assert self.language is not None
         if self.language.toolchain is None:
             raise SandboxError(
@@ -55,7 +59,6 @@ class SandboxVerifier:
                 f"{self.target_dir} has no tests, so nothing could be verified. Add tests ({wanted}) or a "
                 f"{TEST_SCRIPT}, or set `sandbox.require_tests: false` to accept changes that only compile."
             )
-        self._prepare_runner(self.language)
 
     def apply(self, proposal: PatchProposal) -> None:
         """Apply the proposal's file changes to a fresh copy of the target."""
