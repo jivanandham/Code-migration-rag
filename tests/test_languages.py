@@ -11,7 +11,7 @@ from migrator.languages import LanguageError, all_languages, get_language, regis
 from migrator.sandbox.runner import DockerRunner, SandboxError
 from migrator.sandbox.verifier import SandboxVerifier
 
-from .test_cli_migrate import migrate, project, run  # noqa: F401  (fixture)
+from .test_cli_migrate import MODELS, migrate, project, run  # noqa: F401  (fixture)
 
 SPLIT = {
     "c": '#include <stdio.h>\n#define MAX 3\n/* adds */\nstatic int add(int a, int b)\n{\n  return a + b;\n}\nstruct node { int v; };\nint main(void) { return add(1, MAX); }\n',
@@ -122,7 +122,7 @@ def test_unusable_targets_are_refused_before_any_model_call(project, monkeypatch
     result = migrate()
     assert result.exit_code == 1 and "has no tests" in " ".join(result.output.split())
     (root / "out" / "test_smoke.py").write_text("")
-    (root / "config.yaml").write_text("sandbox:\n  mode: docker\n")
+    (root / "config.yaml").write_text(MODELS + "sandbox:\n  mode: docker\n")
     monkeypatch.setenv("PATH", "/nonexistent")
     result = migrate()
     assert result.exit_code == 1 and "Docker is not available" in " ".join(result.output.split())

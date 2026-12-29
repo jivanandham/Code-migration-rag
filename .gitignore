@@ -4,3 +4,4 @@ __pycache__/
 experiments/.traces_cold_start/
 experiments/.traces_m0/
 traces/
+node_modules/

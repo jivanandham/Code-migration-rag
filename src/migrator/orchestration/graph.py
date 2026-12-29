@@ -14,8 +14,7 @@ from __future__ import annotations
 
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
-from typing import Callable
+from typing import Any, Callable
 
 from ..agents.code_reviewer import CodeReviewer
 from ..agents.coder import Coder, suggest_target_path
@@ -44,6 +43,10 @@ from ..sandbox.workspace import TargetWorkspace
 from ..state import StateStore
 
 
+class RunStopped(Exception):
+    """The user asked to stop. Raised between steps, never during a write."""
+
+
 class OrchestrationGraph:
     """Coordinates the multi-agent migration loop.
 
@@ -69,6 +72,10 @@ class OrchestrationGraph:
         max_workers: int = 4,
         code_reviewer: CodeReviewer | None = None,
         workspace: TargetWorkspace | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        stop: threading.Event | None = None,
+        source_dir: str = "",
+        target_dir: str = "",
     ) -> None:
         self.planner = planner
         self.retriever = retriever
@@ -88,6 +95,12 @@ class OrchestrationGraph:
         # Where accepted patches are written. Without one, nothing is written.
         self.workspace = workspace
         self._targets_of: dict[str, set[str]] = {}  # source file -> target files written for it
+        self._stop = stop
+        self._dirs = {"source_dir": source_dir, "target_dir": target_dir}
+        self._on_event = on_event
+        if on_event is not None:
+            state_store.listener = lambda unit: on_event({"type": "unit", "unit": unit})
+            trace_logger.listener = lambda entry: on_event({"type": "step_done", "entry": entry})
 
     def run(
         self,
@@ -108,8 +121,21 @@ class OrchestrationGraph:
                 source_language=self.source_language,
                 target_language=self.target_language,
                 units=ordered,
+                dependencies=self.planner.graph.dependencies(ordered),
+                **self._dirs,
             )
+        self._emit(type="run", state=state)
 
+        try:
+            self._run_units(ordered, state)
+        except RunStopped:
+            for u in self.state.pending_units(state.run_id):
+                if u.status == UnitStatus.IN_PROGRESS:
+                    self._set_status(state.run_id, u.unit, UnitStatus.PENDING)
+        self.state.finish(state.run_id)
+        return state
+
+    def _run_units(self, ordered: list[SymbolRef], state: MigrationState) -> None:
         if self.parallel_leaves:
             self._run_parallel(ordered, state)
         else:
@@ -119,8 +145,19 @@ class OrchestrationGraph:
                     continue  # already done (resume / idempotency)
                 self._migrate_unit(unit, state.run_id)
 
-        state.completed_at = datetime.now()
-        return state
+    def _emit(self, **event: Any) -> None:
+        if self._on_event is not None:
+            self._on_event(event)
+
+    def _begin(self, run_id: str, unit_id: str, step: str, attempt: int = 0) -> None:
+        """Announce a step. A requested stop takes effect here, between steps."""
+        if self._stop is not None and self._stop.is_set():
+            raise RunStopped
+        self._emit(type="step_started", unit_id=unit_id, step=step, attempt=attempt)
+
+    def _set_status(self, run_id: str, unit: SymbolRef, status: UnitStatus, **details: Any) -> None:
+        self.state.update_unit(run_id, unit.qualified_name or unit.name, status=status, **details)
+        self.planner.graph.set_status(unit, status.value)
 
     def _run_parallel(self, ordered: list[SymbolRef], state: MigrationState) -> None:
         """Execute independent leaves concurrently, processing each topo level
@@ -187,7 +224,8 @@ class OrchestrationGraph:
     def _migrate_unit(self, unit: SymbolRef, run_id: str) -> None:
         """Process a single unit through the full loop."""
         unit_id = unit.qualified_name or unit.name
-        self.state.update_unit(run_id, unit_id, status=UnitStatus.IN_PROGRESS)
+        self._begin(run_id, unit_id, "retrieve")
+        self._set_status(run_id, unit, UnitStatus.IN_PROGRESS)
 
         # Translation-memory cache: an identical construct migrated before is
         # reused, not re-generated. Verification still runs — tests stay the
@@ -303,7 +341,7 @@ class OrchestrationGraph:
 
             # Record failed attempt; feed the failure back into the next retry
             last_report = report
-            problem = "verification failed"
+            problem = "the compile check or tests failed"
             self.state.update_unit(
                 run_id, unit_id,
                 retry_count=attempt + 1,
@@ -333,7 +371,7 @@ class OrchestrationGraph:
             unit_id=unit_id,
             step="cache_hit",
             model="cache",
-            result_summary=f"Reused mapping {mapping.id} (confidence={mapping.confidence:.2f})",
+            result_summary=f"Reused an earlier translation (mapping {mapping.id})",
         )
         return PatchProposal(
             unit=unit,
@@ -386,6 +424,7 @@ class OrchestrationGraph:
     ) -> ReviewReport:
         assert self.code_reviewer is not None
         unit_id = unit.qualified_name or unit.name
+        self._begin(run_id, unit_id, "code_review")
         review = self.code_reviewer.review(unit, ctx, proposal)
         self.state.add_unit_cost(run_id, unit_id, review.cost, model=review.model_used)
         self.state.update_unit(run_id, unit_id, last_review=review)
@@ -418,7 +457,14 @@ class OrchestrationGraph:
             unit_id=unit_id,
             step="retrieve",
             tools_called=["retrieve_mappings", "get_neighbors"],
-            result_summary=f"Retrieved {len(ctx.mappings)} mappings, {len(ctx.neighbors)} neighbors, {ctx.token_count} tokens",
+            result_summary=f"Found {len(ctx.neighbors)} related units and {len(ctx.mappings)} past translations",
+            metadata={
+                "neighbors": [n.qualified_name or n.name for n in ctx.neighbors],
+                "mappings": [{"id": m.id, "kind": m.construct_kind, "confidence": m.confidence,
+                              "source": m.source_construct[:300], "target": m.target_construct[:300]}
+                             for m in ctx.mappings],
+                "tokens": ctx.token_count,
+            },
         )
         return ctx
 
@@ -434,6 +480,7 @@ class OrchestrationGraph:
         previous_error: str = "",
     ) -> PatchProposal:
         unit_id = unit.qualified_name or unit.name
+        self._begin(run_id, unit_id, "translate", attempt)
         proposal = self.coder.translate(
             unit, ctx, model_tier=model_tier, previous_failure=previous_failure,
             previous_review=previous_review, previous_error=previous_error,
@@ -451,8 +498,10 @@ class OrchestrationGraph:
             tokens_out=proposal.tokens_out,
             cost=proposal.cost,
             retries=attempt,
-            result_summary=f"Proposed {len(proposal.files_changed)} file(s), high_risk={proposal.high_risk}",
+            result_summary=f"Proposed {', '.join(c.file_path for c in proposal.files_changed) or 'no change'}"
+                           + (" (high risk)" if proposal.high_risk else ""),
         )
+        self.state.update_unit(run_id, unit_id, last_proposal=proposal)
         return proposal
 
     def _log_unusable_reply(
@@ -477,13 +526,15 @@ class OrchestrationGraph:
         )
 
     def _verify(self, proposal: PatchProposal, run_id: str, unit_id: str) -> TestReport:
+        self._begin(run_id, unit_id, "verify")
         report = self.executor.execute(proposal)
         self.tracer.log_step(
             run_id=run_id,
             unit_id=unit_id,
             step="verify",
             tools_called=["run_tests"],
-            result_summary=f"passed={report.passed}, compile={report.compile_ok}, typecheck={report.typecheck_ok}",
+            result_summary="Compiled and passed the tests" if report.passed
+            else "Failed: " + (", ".join(t.name.replace("_", " ") for t in report.tests if t.status.value in ("fail", "error")) or "not verified"),
             test_report=report,
         )
         return report
@@ -499,6 +550,8 @@ class OrchestrationGraph:
 
         # Approval gate for high-risk diffs
         if self.reviewer.should_gate(proposal):
+            self._begin(run_id, unit_id, "review")
+            self.state.update_unit(run_id, unit_id, last_proposal=proposal, last_test_report=report)
             approved, message = self.gate.check(proposal)
             self.tracer.log_step(
                 run_id=run_id,
@@ -507,10 +560,9 @@ class OrchestrationGraph:
                 result_summary=f"Gate: {message}",
             )
             if not approved:
-                self.state.update_unit(
-                    run_id, unit_id,
-                    status=UnitStatus.ESCALATED,
-                    confirmation_status="pending",
+                self._set_status(
+                    run_id, unit, UnitStatus.ESCALATED,
+                    confirmation_status="rejected" if self.gate.approval_callback else "pending",
                     last_proposal=proposal,
                     last_test_report=report,
                 )
@@ -527,6 +579,7 @@ class OrchestrationGraph:
                 run_id=run_id, unit_id=unit_id, step="promote",
                 result_summary=f"Wrote {', '.join(paths)}",
             )
+            self.planner.graph.link_targets(unit, paths)
 
         # Review: record mapping into translation memory
         mapping = self.reviewer.review_and_record(
@@ -534,6 +587,7 @@ class OrchestrationGraph:
             source_language=self.source_language,
             target_language=self.target_language,
         )
+        self.planner.graph.link_mapping(unit, mapping.id)
         # Mid-run learning: index the new mapping immediately so later units
         # in this run can retrieve it
         if not proposal.from_cache:
@@ -542,13 +596,12 @@ class OrchestrationGraph:
             run_id=run_id,
             unit_id=unit_id,
             step="record",
-            result_summary=f"Recorded mapping {mapping.id}: {mapping.construct_kind}",
+            result_summary=f"Saved as an example for later units (mapping {mapping.id})",
         )
 
         self.state.mark_migrated(run_id, unit_id)
-        self.state.update_unit(
-            run_id, unit_id,
-            status=UnitStatus.MIGRATED,
+        self._set_status(
+            run_id, unit, UnitStatus.MIGRATED,
             last_proposal=proposal,
             last_test_report=report,
             confirmation_status="approved",
@@ -607,6 +660,7 @@ class OrchestrationGraph:
     ) -> None:
         unit_id = unit.qualified_name or unit.name
         self.state.mark_escalated(run_id, unit_id)
+        self.planner.graph.set_status(unit, UnitStatus.ESCALATED.value)
         self.tracer.log_step(
             run_id=run_id,
             unit_id=unit_id,
@@ -617,9 +671,10 @@ class OrchestrationGraph:
     def _on_exhausted(self, unit: SymbolRef, run_id: str, problem: str = "") -> None:
         unit_id = unit.qualified_name or unit.name
         self.state.mark_escalated(run_id, unit_id)
+        self.planner.graph.set_status(unit, UnitStatus.ESCALATED.value)
         self.tracer.log_step(
             run_id=run_id,
             unit_id=unit_id,
             step="escalate",
-            result_summary=f"Escalated to human after {self.max_retries} attempts; last: {problem}",
+            result_summary=f"Needs a human after {self.max_retries} attempts. Last problem: {problem}",
         )

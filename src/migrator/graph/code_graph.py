@@ -295,27 +295,54 @@ class InMemoryGraph:
         return sorted_list
 
 
+def connect(cfg: Any) -> tuple[Any, str]:
+    """(driver, "") when Neo4j answers, else (None, reason)."""
+    driver = None
+    try:
+        from neo4j import GraphDatabase
+        driver = GraphDatabase.driver(
+            cfg.uri, auth=(cfg.username, cfg.password), connection_timeout=3, notifications_min_severity="OFF",
+        )
+        driver.verify_connectivity()
+        return driver, ""
+    except Exception as e:
+        if driver is not None:
+            driver.close()
+        return None, str(e)[:300]
+
+
 class CodeGraph:
     """High-level interface to the code property graph + translation memory.
 
     Abstracts the backend (in-memory or Neo4j) behind a consistent API.
     """
 
-    def __init__(self, use_neo4j: bool = False, neo4j_config: Any = None, driver: Any = None) -> None:
+    def __init__(
+        self, use_neo4j: bool = False, neo4j_config: Any = None, driver: Any = None, project: str = "",
+    ) -> None:
         self._mem = InMemoryGraph()
-        self._neo4j = None
-        if driver is not None:
-            self._neo4j = driver  # injectable for tests
-        elif use_neo4j and neo4j_config:
-            try:
-                from neo4j import GraphDatabase
-                self._neo4j = GraphDatabase.driver(
-                    neo4j_config.uri,
-                    auth=(neo4j_config.username, neo4j_config.password),
-                )
-                self._neo4j.verify_connectivity()
-            except Exception:
-                self._neo4j = None  # fall back to in-memory
+        self.project = project  # keeps several projects apart in one database
+        self.neo4j_error = ""
+        self._links: list[tuple[str, str, str]] = []  # (symbol id, relation, target path or mapping id)
+        self._neo4j = driver  # injectable for tests
+        if driver is None and use_neo4j and neo4j_config:
+            self._neo4j, self.neo4j_error = connect(neo4j_config)
+
+    def close(self) -> None:
+        if self._neo4j is not None and hasattr(self._neo4j, "close"):
+            self._neo4j.close()
+            self._neo4j = None
+
+    def _db_id(self, node_id: str) -> str:
+        return f"{self.project}:{node_id}" if self.project else node_id
+
+    def clear_project(self) -> None:
+        """Remove what an earlier run stored for this project. Mappings stay."""
+        if self.project:
+            self._neo4j_write(
+                "MATCH (n) WHERE (n:Symbol OR n:TargetFile) AND n.project = $project DETACH DELETE n",
+                project=self.project,
+            )
 
     def _neo4j_write(self, query: str, **params: Any) -> None:
         """Mirror a write to Neo4j when connected. In-memory stays authoritative
@@ -331,8 +358,8 @@ class CodeGraph:
                 session.run(query, **params)
         except (NameError, AttributeError, TypeError, SyntaxError):
             raise  # programming error — must not be swallowed
-        except Exception:
-            pass  # driver/connection error — degraded to in-memory
+        except Exception as e:
+            self.neo4j_error = str(e)[:300]  # driver/connection error — degraded to in-memory
 
     @property
     def backend(self) -> str:
@@ -355,7 +382,9 @@ class CodeGraph:
         self._mem.add_node(GraphNode(id=node_id, label=symbol.kind.capitalize(), properties=props))
         self._neo4j_write(
             "MERGE (n:Symbol {id: $id}) SET n += $props",
-            id=node_id, props={k: v for k, v in props.items() if isinstance(v, (str, int, float, bool))},
+            id=self._db_id(node_id),
+            props={"project": self.project, "status": "pending",
+                   **{k: v for k, v in props.items() if isinstance(v, (str, int, float, bool))}},
         )
         return node_id
 
@@ -377,8 +406,72 @@ class CodeGraph:
         self._neo4j_write(
             "MATCH (a:Symbol {id: $src}) MATCH (b:Symbol {id: $tgt}) "
             "MERGE (a)-[r:RELATES {relation: $rel}]->(b)",
-            src=src_id, tgt=tgt_id, rel=relation,
+            src=self._db_id(src_id), tgt=self._db_id(tgt_id), rel=relation,
         )
+
+    # ── Progress of a migration ─────────────────────────────────────
+
+    def set_status(self, symbol: SymbolRef, status: str) -> None:
+        node = self.find_node(symbol)
+        if node:
+            node.properties["status"] = status
+        self._neo4j_write(
+            "MATCH (n:Symbol {id: $id}) SET n.status = $status, n.updated_at = datetime()",
+            id=self._db_id(self._symbol_id(symbol)), status=status,
+        )
+
+    def link_targets(self, symbol: SymbolRef, paths: list[str]) -> None:
+        """Remember which target files a unit was written to."""
+        node_id = self._symbol_id(symbol)
+        self._links += [(node_id, "MIGRATED_TO", p) for p in paths]
+        self._neo4j_write(
+            "MATCH (s:Symbol {id: $id}) UNWIND $paths AS path "
+            "MERGE (f:TargetFile {id: $project + ':' + path}) SET f.path = path, f.project = $project "
+            "MERGE (s)-[:MIGRATED_TO]->(f)",
+            id=self._db_id(node_id), paths=paths, project=self.project,
+        )
+
+    def link_mapping(self, symbol: SymbolRef, mapping_id: str) -> None:
+        """Remember which translation-memory entry came from a unit."""
+        node_id = self._symbol_id(symbol)
+        self._links.append((node_id, "LEARNED", mapping_id))
+        self._neo4j_write(
+            "MATCH (s:Symbol {id: $id}) MATCH (m:Mapping {id: $mapping}) MERGE (s)-[:LEARNED]->(m)",
+            id=self._db_id(node_id), mapping=mapping_id,
+        )
+
+    def dependencies(self, symbols: list[SymbolRef]) -> list[tuple[str, str]]:
+        """(unit, unit it needs) for the given symbols, by unit name."""
+        names = {self._symbol_id(s): s.qualified_name or s.name for s in symbols}
+        return sorted({
+            (names[e.source], names[e.target])
+            for node_id in names for e in self._mem.edges_of(node_id)
+            if e.source in names and e.target in names and e.relation in ("calls", "imports", "depends_on")
+        })
+
+    def counts(self) -> dict[str, int]:
+        """Size of this project's graph, from the database when connected."""
+        if self._neo4j is not None:
+            try:
+                with self._neo4j.session() as session:
+                    record = session.run(
+                        "OPTIONAL MATCH (s:Symbol {project: $p}) WITH count(s) AS units "
+                        "OPTIONAL MATCH (:Symbol {project: $p})-[r:RELATES]->() WITH units, count(r) AS dependencies "
+                        "OPTIONAL MATCH (f:TargetFile {project: $p}) WITH units, dependencies, count(f) AS files "
+                        "OPTIONAL MATCH (:Symbol {project: $p})-[:LEARNED]->(m:Mapping) "
+                        "RETURN units, dependencies, files, count(DISTINCT m) AS mappings",
+                        p=self.project,
+                    ).single()
+                return dict(record)
+            except Exception as e:
+                self.neo4j_error = str(e)[:300]
+        symbols = [n for n in self.all_nodes() if n.label != "Mapping"]
+        return {
+            "units": len(symbols),
+            "dependencies": sum(e.relation != "equivalent_to" for es in self._mem._out_edges.values() for e in es),
+            "files": len({t for _, relation, t in self._links if relation == "MIGRATED_TO"}),
+            "mappings": len({t for _, relation, t in self._links if relation == "LEARNED"}),
+        }
 
     def get_neighbors(self, symbol: SymbolRef | str, depth: int = 1) -> list[GraphNode]:
         node_id = symbol if isinstance(symbol, str) else self._symbol_id(symbol)

@@ -195,6 +195,9 @@ class MigrationState(BaseModel):
     target_language: str
     units: list[UnitState] = Field(default_factory=list)
     migrated_units: set[str] = Field(default_factory=set)
+    source_dir: str = ""
+    target_dir: str = ""
+    dependencies: list[tuple[str, str]] = Field(default_factory=list, description="(unit, unit it needs)")
     total_cost: float = 0.0
     started_at: datetime = Field(default_factory=datetime.now)
     completed_at: datetime | None = None

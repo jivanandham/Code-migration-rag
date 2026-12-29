@@ -76,6 +76,9 @@ class DenseIndex:
         self._ids: list[int] = []
 
     def add(self, vec: list[float], doc_id: int) -> None:
+        # No embedding, or one from another model: keyword search still finds it
+        if not vec or (self._vectors is not None and len(vec) != self._vectors.shape[1]):
+            return
         arr = np.array([vec], dtype=np.float32)
         if self._vectors is None:
             self._vectors = arr
@@ -84,7 +87,7 @@ class DenseIndex:
         self._ids.append(doc_id)
 
     def search(self, query_vec: list[float], top_k: int = 20) -> list[tuple[int, float]]:
-        if self._vectors is None or len(self._ids) == 0:
+        if self._vectors is None or len(query_vec) != self._vectors.shape[1]:
             return []
         q = np.array(query_vec, dtype=np.float32)
         # cosine similarity

@@ -1,76 +1,69 @@
 # Graph-RAG Migrator configuration
 
+# Graph database. `mig db start` runs it in Docker, reachable only from this
+# machine. If it is not running, the graph is kept in memory.
 neo4j:
+  enabled: true
   uri: bolt://localhost:7687
   username: neo4j
-  password: password
+  password: ""                   # empty: the password `mig db start` generated
 
-# ── LLM Provider Configuration ───────────────────────────────────────────
-# Supported providers: openai, anthropic, gemini, ollama, vllm, lmstudio,
-# groq, together, openai-compat (any OpenAI-compatible endpoint)
+# ── Models ───────────────────────────────────────────────────────────────
+# cheap: simple units. strong: complex units, retries and code review.
+# embedding: optional, adds search by meaning to keyword search.
 #
-# Examples (uncomment the block you want):
+# Your source code is sent to the provider of each tier. `mig migrate` prints
+# where before it starts. A tier you leave out never falls back to OpenAI
+# unless another tier already uses it.
 #
-# # OpenAI (default)
-# cheap:    { provider: openai, model: gpt-4o-mini }
-# strong:   { provider: openai, model: gpt-4o }
+# Names checked on 2026-12-27. API keys come from the environment
+# (OPENAI_API_KEY, GEMINI_API_KEY, GROQ_API_KEY, TOGETHER_API_KEY,
+# ANTHROPIC_API_KEY) or from `api_key: ...` on the tier. Local servers need none.
 #
-# # Google Gemini
-# cheap:    { provider: gemini, model: gemini-2.0-flash }
-# strong:   { provider: gemini, model: gemini-2.5-pro }
-#
-# # Google Gemini (budget-friendly)
-# cheap:    { provider: gemini, model: gemini-2.0-flash-lite }
-# strong:   { provider: gemini, model: gemini-2.5-flash }
-#
-# # Anthropic Claude
-# cheap:    { provider: anthropic, model: claude-3-5-haiku-20241022 }
-# strong:   { provider: anthropic, model: claude-3-5-sonnet-20241022 }
-#
-# # Ollama (local, free — install from ollama.com, pull a model first)
-# cheap:    { provider: ollama, model: qwen2.5-coder:7b }
-# strong:   { provider: ollama, model: llama3.1:70b }
-#
-# # Groq (fast inference, free tier)
-# cheap:    { provider: groq, model: llama-3.3-70b-versatile }
-# strong:   { provider: groq, model: llama-3.3-70b-versatile }
-#
-# # Together AI
-# cheap:    { provider: together, model: meta-llama/Llama-3.3-70B-Instruct-Turbo }
-# strong:   { provider: together, model: meta-llama/Llama-3.3-70B-Instruct-Turbo }
-#
-# # vLLM / LM Studio (local OpenAI-compatible server)
-# cheap:    { provider: openai-compat, model: my-model, base_url: "http://localhost:8000/v1" }
-# strong:   { provider: openai-compat, model: my-model, base_url: "http://localhost:8000/v1" }
-#
-# # Mix providers (cheap on Gemini, strong on OpenAI)
-# cheap:    { provider: gemini, model: gemini-2.0-flash }
-# strong:   { provider: openai, model: gpt-4o }
-#
-# # Mix providers (cheap on Gemini, strong on Anthropic)
-# cheap:    { provider: gemini, model: gemini-2.5-flash }
-# strong:   { provider: anthropic, model: claude-3-5-sonnet-20241022 }
-#
-# API keys: set via env var (OPENAI_API_KEY, ANTHROPIC_API_KEY,
-# GEMINI_API_KEY or GOOGLE_API_KEY, GROQ_API_KEY, TOGETHER_API_KEY)
-# or add `api_key: ...` to the model config.
-# Ollama/vLLM/LM Studio need no key — just a running server.
+# temperature: leave it out unless your model supports it; many now reject it.
+# max_tokens: includes the model's hidden reasoning, so keep it generous.
 
+# OpenAI (default)
 models:
-  cheap:
-    provider: openai
-    model: gpt-4o-mini
-    temperature: 0.0
-    max_tokens: 4096
-  strong:
-    provider: openai
-    model: gpt-4o
-    temperature: 0.0
-    max_tokens: 8192
-  embedding:
-    provider: openai
-    model: text-embedding-3-small
-    dimensions: 1536
+  cheap:     { provider: openai, model: gpt-6-luna, max_tokens: 32000 }
+  strong:    { provider: openai, model: gpt-6.2-sol, max_tokens: 32000 }
+  embedding: { provider: openai, model: text-embedding-3-small }
+
+# To use another provider, replace the block above with one of these.
+#
+# # Google Gemini (pip install -e ".[gemini]")
+# models:
+#   cheap:     { provider: gemini, model: gemini-3.5-flash-lite, max_tokens: 32000 }
+#   strong:    { provider: gemini, model: gemini-3.8-flash, max_tokens: 32000 }   # or gemini-4-carbon
+#   embedding: { provider: gemini, model: gemini-embedding-2 }
+#
+# # Open models on your own machine, with Ollama. Raise its context length or
+# # it cuts off long prompts: OLLAMA_CONTEXT_LENGTH=32000 ollama serve
+# models:
+#   cheap:     { provider: ollama, model: "gpt-oss:20b", max_tokens: 12000 }
+#   strong:    { provider: ollama, model: "qwen3-coder:30b", max_tokens: 12000 }
+#   embedding: { provider: ollama, model: "qwen3-embedding:0.6b" }
+#
+# # Open models on your own machine, with LM Studio (port 1234) or vLLM (8000).
+# # Set base_url if yours runs elsewhere. Load the model with 32000 context.
+# models:
+#   cheap:  { provider: lmstudio, model: google/gemma-4-12b-qat, max_tokens: 12000 }
+#   strong: { provider: lmstudio, model: google/gemma-4-12b-qat, max_tokens: 12000 }
+#
+# # Open models hosted by Groq
+# models:
+#   cheap:  { provider: groq, model: openai/gpt-oss-20b, max_tokens: 32000 }
+#   strong: { provider: groq, model: openai/gpt-oss-120b, max_tokens: 32000 }
+#
+# # Open models hosted by Together AI
+# models:
+#   cheap:  { provider: together, model: zai-org/GLM-5.3-Flash, max_tokens: 32000 }
+#   strong: { provider: together, model: deepseek-ai/DeepSeek-V4.1-Flash, max_tokens: 32000 }
+#
+# # Any other OpenAI-compatible server
+# models:
+#   cheap:  { provider: openai-compat, model: my-model, base_url: "http://localhost:8000/v1" }
+#   strong: { provider: openai-compat, model: my-model, base_url: "http://localhost:8000/v1" }
 
 retrieval:
   dense_weight: 0.5

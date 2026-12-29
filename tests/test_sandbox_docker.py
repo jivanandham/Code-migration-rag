@@ -116,9 +116,10 @@ def test_cobol_to_java_through_the_cli(tmp_path, monkeypatch):
 
     from migrator.llm.client import LLMClient, LLMResponse
 
-    from .test_cli_migrate import run
+    from .test_cli_migrate import MODELS, run
 
     monkeypatch.chdir(tmp_path)
+    (tmp_path / "config.yaml").write_text(MODELS)
     (tmp_path / "old").mkdir()
     (tmp_path / "old" / "INC.CBL").write_text(SAMPLES["cobol"][1])
     (tmp_path / "new").mkdir()

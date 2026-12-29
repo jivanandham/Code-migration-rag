@@ -5,6 +5,8 @@ Commands:
     migrate  — Run the autonomous migration loop
     eval     — Evaluate a migration run
     graph    — Inspect the code property graph
+    ui       — Run and watch migrations in the browser
+    db       — Start or stop the Neo4j graph database
 """
 from __future__ import annotations
 
@@ -18,29 +20,16 @@ import click
 from rich.console import Console
 from rich.table import Table
 
-from .analyzer import CodeAnalyzer
 from .config import Config
-from .contracts import Mapping, PatchProposal, UnitStatus
+from .contracts import PatchProposal, UnitStatus
 from .eval.evaluator import Evaluator
-from .gates import ApprovalGate, RiskAssessor
-from .graph.code_graph import CodeGraph
-from .graph.store import GraphStateError, load_mappings, save_graph_state
+from .graph import neo4j_server
+from .graph.store import save_graph_state
 from .languages import LanguageError, all_languages, get_language, register_custom
-from .llm.client import LLMClient, EmbeddingClient
-from .observe.observer import MigrationObserver
-from .orchestration.graph import OrchestrationGraph
-from .retrieval.hybrid import Retriever
-from .sandbox.runner import SandboxError
-from .sandbox.verifier import SandboxVerifier
-from .sandbox.workspace import TargetWorkspace
-from .state import StateStore
-from .agents.planner import Planner
-from .agents.retriever_agent import RetrieverAgent
-from .agents.code_reviewer import CodeReviewer
-from .agents.coder import Coder
-from .agents.executor import Executor
-from .agents.reviewer import Reviewer
 from .observability import TraceLogger
+from .observe.observer import MigrationObserver
+from .sandbox.workspace import TargetWorkspace
+from .service import Request, SetupError, build_embedder, build_graph, prepare, state_dir, warn_embedding_errors
 
 console = Console()
 
@@ -53,10 +42,6 @@ def _load_config(config_path: str | None) -> Config:
         if Path(p).exists():
             return Config.from_yaml(p)
     return Config()
-
-
-def _build_graph(config: Config) -> CodeGraph:
-    return CodeGraph(use_neo4j=False, neo4j_config=config.neo4j)
 
 
 def _ask_approval(target: str) -> Callable[[PatchProposal], bool]:
@@ -79,12 +64,8 @@ def _ask_approval(target: str) -> Callable[[PatchProposal], bool]:
     return ask
 
 
-def _build_llm(config: Config) -> LLMClient:
-    return LLMClient(cheap=config.models.cheap, strong=config.models.strong)
-
-
-def _build_embedder(config: Config) -> EmbeddingClient:
-    return EmbeddingClient(config.models.embedding)
+def _say(message: str) -> None:
+    console.print(message, style="dim", markup=False, highlight=False)
 
 
 def _language(ctx: click.Context, param: click.Parameter, value: str) -> str:
@@ -116,8 +97,8 @@ def main(ctx: click.Context, config: str | None) -> None:
 def observe(ctx: click.Context, source: str, target: str, lang: str, target_lang: str) -> None:
     """Observe human migrations and build the graph + translation memory."""
     config: Config = ctx.obj["config"]
-    graph = _build_graph(config)
-    embedder = _build_embedder(config)
+    graph = build_graph(config, _say)
+    embedder = build_embedder(config, _say)
 
     observer = MigrationObserver(
         graph=graph,
@@ -133,10 +114,7 @@ def observe(ctx: click.Context, source: str, target: str, lang: str, target_lang
     console.print(f"  Nodes: {len(graph.all_nodes())}")
     console.print(f"  Mappings recorded: {len(mappings)}")
 
-    # Index mappings for retrieval
-    retriever = Retriever(graph=graph, embed_fn=embedder.embed)
-    retriever.index_mappings(mappings)
-
+    warn_embedding_errors(embedder, _say)
     out_path = Path("graph_state.json")
     save_graph_state(graph, out_path)
     console.print(f"\n  Saved graph state to {out_path}")
@@ -152,106 +130,14 @@ def observe(ctx: click.Context, source: str, target: str, lang: str, target_lang
 def migrate(ctx: click.Context, source: str, target: str, lang: str, target_lang: str, graph_state: str) -> None:
     """Run the autonomous migration loop."""
     config: Config = ctx.obj["config"]
-    graph = _build_graph(config)
-    embedder = _build_embedder(config)
-    llm = _build_llm(config)
-
-    # Fail before spending anything on model calls
-    sandbox = SandboxVerifier(config.sandbox, target_dir=target, target_language=target_lang)
-    if config.sandbox.mode == "docker":
-        console.print(f"[dim]Preparing the {get_language(target_lang).title} sandbox (the first time takes a few minutes)...[/]")
-    else:
-        console.print("[bold red]Sandbox mode is local: model-written code runs directly on this machine[/]")
     try:
-        sandbox.prepare()
-    except SandboxError as e:
+        migration = prepare(
+            config, Request(source, target, lang, target_lang, graph_state), say=_say,
+            approve=_ask_approval(target) if sys.stdin.isatty() else None,
+        )
+    except SetupError as e:
         raise click.ClickException(str(e))
-
-    # Load what `mig observe` learned
-    gs_path = Path(graph_state)
-    learned: list[Mapping] = []
-    if gs_path.exists():
-        try:
-            learned = load_mappings(gs_path)
-        except GraphStateError as e:
-            raise click.ClickException(str(e))
-        for mapping in learned:
-            graph.record_mapping(mapping)
-        console.print(f"  Loaded {len(learned)} learned mappings from {gs_path}")
-
-    # Analyze source code
-    analyzer = CodeAnalyzer(language=lang)
-    console.print(f"[bold blue]Analyzing source:[/] {source}")
-    symbols, relations = analyzer.analyze_directory(source)
-    units = analyzer.migration_units(symbols)
-    if not units:
-        raise click.ClickException(f"No {lang} code found in {source}")
-
-    # Build graph
-    for unit in units:
-        graph.add_symbol(unit, extra_props={
-            "file_imports": analyzer.file_imports.get(unit.file_path, ""),
-        })
-    edges = graph.link_relations(units, relations)
-    console.print(f"  Found {len(units)} units to migrate, {edges} dependencies between them")
-
-    # Index code for retrieval
-    retriever = Retriever(
-        graph=graph,
-        embed_fn=embedder.embed,
-        dense_weight=config.retrieval.dense_weight,
-        bm25_weight=config.retrieval.bm25_weight,
-        top_k_hybrid=config.retrieval.top_k_hybrid,
-        top_k_rerank=config.retrieval.top_k_rerank,
-        graph_expansion_depth=config.retrieval.graph_expansion_depth,
-        context_budget_tokens=config.retrieval.context_budget_tokens,
-        min_neighbors=config.retrieval.min_neighbors,
-    )
-    for unit in units:
-        retriever.index_code(unit, unit.code)
-    retriever.index_mappings(learned)
-
-    # Build agents
-    risk_assessor = RiskAssessor(high_risk_patterns=config.risk_policy.high_risk_patterns)
-    gate = ApprovalGate(
-        require_approval=config.risk_policy.require_approval,
-        auto_merge_low_risk=config.risk_policy.auto_merge_low_risk,
-        approval_callback=_ask_approval(target) if sys.stdin.isatty() else None,
-    )
-    state_dir = Path(config.observability.trace_dir) / "state"
-    state_store = StateStore(persist_dir=str(state_dir))
-    trace_logger = TraceLogger(
-        trace_dir=config.observability.trace_dir,
-        mask=config.observability.mask_secrets,
-    )
-
-    planner = Planner(graph)
-    retriever_agent = RetrieverAgent(retriever)
-    coder = Coder(llm, risk_assessor, source_language=lang, target_language=target_lang)
-    executor = Executor(sandbox)
-    reviewer = Reviewer(graph)
-    code_reviewer = CodeReviewer(
-        llm, source_language=lang, target_language=target_lang,
-        model_tier=config.review.model_tier, workspace=sandbox.workspace,
-        use_model=config.review.enabled,
-    )
-
-    orch = OrchestrationGraph(
-        planner=planner,
-        retriever=retriever_agent,
-        coder=coder,
-        executor=executor,
-        reviewer=reviewer,
-        gate=gate,
-        state_store=state_store,
-        trace_logger=trace_logger,
-        max_retries=config.orchestration.max_retries,
-        retry_escalation_model=config.orchestration.retry_escalation_model,
-        source_language=lang,
-        target_language=target_lang,
-        code_reviewer=code_reviewer,
-        workspace=sandbox.workspace,
-    )
+    units, state_store, trace_logger = migration.units, migration.states, migration.tracer
 
     console.print(f"\n[bold blue]Starting migration:[/] {len(units)} units")
     console.print(f"  Max retries: {config.orchestration.max_retries}")
@@ -259,7 +145,7 @@ def migrate(ctx: click.Context, source: str, target: str, lang: str, target_lang
     review_mode = f"{config.review.model_tier} model" if config.review.enabled else "rule checks only"
     console.print(f"  Code review: {review_mode}")
 
-    state = orch.run(units)
+    state = migration.run()
 
     # Print summary
     summary = state_store.summary(state.run_id)
@@ -298,7 +184,7 @@ def migrate(ctx: click.Context, source: str, target: str, lang: str, target_lang
                     console.print(f"    review [{issue.severity}] {issue.description}", markup=False)
 
     console.print(f"\n  Traces saved to: {config.observability.trace_dir}")
-    console.print(f"  Proposals, including unapplied ones: {state_dir / f'run_{state.run_id}.json'}")
+    console.print(f"  Proposals, including unapplied ones: {state_dir(config) / f'run_{state.run_id}.json'}")
 
 
 @main.command()
@@ -408,6 +294,57 @@ def traces(ctx: click.Context, run_id: str | None, unit: str | None, step: str |
         )
     console.print(table)
     console.print(f"  Total cost: ${total_cost:.4f} across {len(entries)} steps")
+
+
+@main.command()
+@click.option("--port", default=8765, help="Port on this machine")
+@click.option("--no-browser", is_flag=True, help="Only print the address")
+@click.pass_context
+def ui(ctx: click.Context, port: int, no_browser: bool) -> None:
+    """Run and watch migrations in the browser."""
+    try:
+        from .ui.server import serve
+    except ImportError as e:
+        raise click.ClickException(f'The web UI is not installed ({e.name}); run: pip install -e ".[ui]"')
+    serve(ctx.obj["config"], port=port, open_browser=not no_browser, say=lambda m: console.print(m, soft_wrap=True, markup=False))
+
+
+@main.group()
+def db() -> None:
+    """Start or stop the Neo4j graph database (runs in Docker)."""
+
+
+@db.command("start")
+@click.pass_context
+def db_start(ctx: click.Context) -> None:
+    """Start Neo4j. The first time downloads about 1 GB."""
+    cfg = ctx.obj["config"].neo4j
+    try:
+        neo4j_server.start(cfg)
+    except neo4j_server.Neo4jServerError as e:
+        raise click.ClickException(str(e))
+    console.print(f"Neo4j is running. Explore the graph at {neo4j_server.BROWSER_URL}")
+    console.print(f"  User: {cfg.username}")
+    if not cfg.password:
+        console.print(f"  Password: see {neo4j_server.password_file()}", soft_wrap=True)
+
+
+@db.command("stop")
+def db_stop() -> None:
+    """Stop Neo4j. Its data is kept."""
+    try:
+        neo4j_server.stop()
+    except neo4j_server.Neo4jServerError as e:
+        raise click.ClickException(str(e))
+    console.print("Neo4j stopped")
+
+
+@db.command("status")
+@click.pass_context
+def db_status(ctx: click.Context) -> None:
+    """Say whether Neo4j can be reached."""
+    running = neo4j_server.is_reachable(ctx.obj["config"].neo4j)
+    console.print("Neo4j is running" if running else "Neo4j is not running. Start it with `mig db start`")
 
 
 if __name__ == "__main__":

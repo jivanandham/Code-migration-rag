@@ -21,7 +21,7 @@ from ..llm.client import LLMClient, MalformedOutputError
 from ..gates import RiskAssessor
 from ..languages import find_language, title_of
 
-PROMPT_VERSION = "v1.2"
+PROMPT_VERSION = "v1.3"
 
 
 def suggest_target_path(source_path: str, target_language: str) -> str:
@@ -221,7 +221,6 @@ class Coder:
                     "file_path": "path/to/target/file",
                     "change_type": "create|modify|delete",
                     "content": "full target file content",
-                    "diff": "unified diff if available",
                 }
             ],
             "mappings_used": [
@@ -267,20 +266,24 @@ class Coder:
     ) -> PatchProposal:
         files_changed: list[Diff] = []
         for f in raw.get("files_changed", []):
+            change_type = f.get("change_type") or "create"
+            content = f.get("content", "")
             files_changed.append(Diff(
                 file_path=f.get("file_path", ""),
-                change_type=f.get("change_type", "create"),
-                content=f.get("content", ""),
-                diff=f.get("diff", ""),
+                change_type=change_type,
+                content="" if content is None and change_type == "delete" else content,
             ))
 
         mappings_used: list[MappingRef] = []
-        for m in raw.get("mappings_used", []):
-            mappings_used.append(MappingRef(
-                mapping_id="",
-                source_construct=m.get("source_construct", ""),
-                target_construct=m.get("target_construct", ""),
-            ))
+        # The fields below only inform: null or an odd shape must not cost the whole reply
+        used = raw.get("mappings_used")
+        for m in used if isinstance(used, list) else []:
+            if isinstance(m, dict):
+                mappings_used.append(MappingRef(
+                    mapping_id="",
+                    source_construct=str(m.get("source_construct") or ""),
+                    target_construct=str(m.get("target_construct") or ""),
+                ))
 
         # Link mappings_used to actual retrieved mappings by construct match
         for mu in mappings_used:
@@ -290,8 +293,9 @@ class Coder:
                     mu.similarity = ctx.retrieval_scores.get(f"mapping_{rm.id}", 0.0)
                     break
 
-        high_risk = raw.get("high_risk", False)
-        risk_reasons = raw.get("risk_reasons", [])
+        high_risk = bool(raw.get("high_risk"))
+        reasons = raw.get("risk_reasons") or []
+        risk_reasons = [str(x) for x in (reasons if isinstance(reasons, list) else [reasons])]
 
         # Deterministic risk assessment — don't trust the model's self-assessment
         assessed_risk, assessed_reasons = self.risk_assessor.assess(
@@ -305,7 +309,7 @@ class Coder:
             unit=unit,
             files_changed=files_changed,
             mappings_used=mappings_used,
-            rationale=raw.get("rationale", ""),
+            rationale=str(raw.get("rationale") or ""),
             high_risk=assessed_risk,
             risk_reasons=assessed_reasons,
             model_used=f"{model_tier}:{self.llm.cheap.model if model_tier == 'cheap' else self.llm.strong.model}",

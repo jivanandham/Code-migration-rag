@@ -11,7 +11,7 @@ import re
 import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .contracts import TraceEntry
 
@@ -39,6 +39,7 @@ class TraceLogger:
         self.trace_dir.mkdir(parents=True, exist_ok=True)
         self.mask = mask
         self._entries: list[TraceEntry] = []
+        self.listener: Callable[[TraceEntry], None] | None = None  # told about every entry
         self._lock = threading.Lock()
 
     def log(self, entry: TraceEntry) -> None:
@@ -52,6 +53,8 @@ class TraceLogger:
                         test.message = mask_secrets(test.message)
             self._entries.append(entry)
             self._flush(entry)
+        if self.listener:
+            self.listener(entry)
 
     def log_step(
         self,

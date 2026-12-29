@@ -33,7 +33,9 @@ def apply_tax(amount):
 
 
 # These tests are about the pipeline; test_sandbox_docker.py covers containers
-LOCAL = "sandbox:\n  mode: local\n"
+# The model call is faked; ollama needs no key and sends nothing by itself
+MODELS = "models:\n  cheap: {provider: ollama, model: m}\n"
+LOCAL = MODELS + "sandbox:\n  mode: local\n"
 
 
 class FakeModels:
